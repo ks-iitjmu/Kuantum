@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A 9-sided "cookie" (Material 3 Expressive shape) holding a chat bubble with a K. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M54,28 C58,28 60,31 63,32 C66,33 70,32 72,35 C74,38 73,42 75,45 C77,48 80,50 80,54 C80,58 77,60 75,63 C73,66 74,70 72,73 C70,76 66,75 63,76 C60,77 58,80 54,80 C50,80 48,77 45,76 C42,75 38,76 36,73 C34,70 35,66 33,63 C31,60 28,58 28,54 C28,50 31,48 33,45 C35,42 34,38 36,35 C38,32 42,33 45,32 C48,31 50,28 54,28 Z" />
+    <path android:fillColor="#FF5B7BF5"
+        android:pathData="M48,44 L52,44 L52,52.5 L59.5,44 L64.5,44 L56.5,53 L65,64 L60,64 L53.6,55.6 L52,57.4 L52,64 L48,64 Z" />
+</vector>
