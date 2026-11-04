@@ -1,0 +1,268 @@
+//! Kotlin-facing API for the Kuantum protocol, generated with UniFFI.
+//!
+//! Everything crosses the boundary as bytes in the protocol's own wire formats, so Kotlin never
+//! handles key material piecemeal. Objects are thread-safe and can be shared between coroutines.
+//!
+//! Persistence contract: after any call that changes state (`encrypt`, `decrypt`, `respond`,
+//! `top_up_upload`, key rotation), save `to_bytes()` of every object involved. Encrypt the bytes
+//! with an Android Keystore key before writing them to disk.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use kuantum_protocol as kp;
+
+uniffi::setup_scaffolding!();
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum KuantumError {
+    #[error("invalid signature: {0}")]
+    InvalidSignature(String),
+    #[error("invalid public key")]
+    InvalidKey,
+    #[error("malformed input: {0}")]
+    Malformed(String),
+    #[error("message authentication failed")]
+    DecryptionFailed,
+    #[error("too many skipped messages")]
+    TooManySkipped,
+    #[error("unknown or already used prekey")]
+    UnknownPreKey,
+    #[error("cannot send before receiving the first message")]
+    NotReadyToSend,
+    #[error("message belongs to a different session")]
+    WrongSession,
+}
+
+impl From<kp::Error> for KuantumError {
+    fn from(e: kp::Error) -> Self {
+        match e {
+            kp::Error::InvalidSignature(what) => Self::InvalidSignature(what.into()),
+            kp::Error::InvalidKey => Self::InvalidKey,
+            kp::Error::Decode(what) => Self::Malformed(what.into()),
+            kp::Error::DecryptionFailed => Self::DecryptionFailed,
+            kp::Error::TooManySkipped => Self::TooManySkipped,
+            kp::Error::UnknownPreKey | kp::Error::PreKeyMismatch => Self::UnknownPreKey,
+            kp::Error::NotReadyToSend => Self::NotReadyToSend,
+            kp::Error::WrongSession => Self::WrongSession,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, KuantumError>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// The user's identity key and private prekeys. One per installation.
+#[derive(uniffi::Object)]
+pub struct KuantumAccount(Mutex<kp::Account>);
+
+#[uniffi::export]
+impl KuantumAccount {
+    /// New identity with `one_time_keys` one-time prekeys of each kind (100 is a good default).
+    #[uniffi::constructor]
+    pub fn create(one_time_keys: u32) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(kp::Account::create(one_time_keys))))
+    }
+
+    #[uniffi::constructor]
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self(Mutex::new(kp::Account::from_bytes(&bytes)?))))
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        lock(&self.0).to_bytes().to_vec()
+    }
+
+    /// Ed25519 public identity key (32 bytes).
+    pub fn identity_key(&self) -> Vec<u8> {
+        lock(&self.0).identity_key().to_vec()
+    }
+
+    /// Body for `PUT /v1/keys` (registration / reinstall).
+    pub fn pre_key_upload(&self) -> Vec<u8> {
+        lock(&self.0).pre_key_upload().encode()
+    }
+
+    /// Generates fresh one-time keys and returns the body for `POST /v1/keys`.
+    /// Persist the account afterwards.
+    pub fn top_up_upload(&self, one_time_keys: u32, kem_one_time_keys: u32) -> Vec<u8> {
+        let mut account = lock(&self.0);
+        let one_time_pre_keys = account.generate_one_time_pre_keys(one_time_keys);
+        let one_time_kem_pre_keys = account.generate_one_time_kem_pre_keys(kem_one_time_keys);
+        kp::PreKeyUpload { one_time_pre_keys, one_time_kem_pre_keys, ..account.pre_key_upload() }.encode()
+    }
+
+    /// Weekly: new signed prekey. Returns the body for `POST /v1/keys`. Persist the account afterwards.
+    pub fn rotate_signed_pre_key(&self) -> Vec<u8> {
+        let mut account = lock(&self.0);
+        account.rotate_signed_pre_key();
+        kp::PreKeyUpload { one_time_pre_keys: vec![], one_time_kem_pre_keys: vec![], ..account.pre_key_upload() }
+            .encode()
+    }
+
+    /// Forget old signed prekeys (keep about a month for delayed messages).
+    pub fn prune_signed_pre_keys(&self, max_age_secs: u64) {
+        lock(&self.0).prune_signed_pre_keys(max_age_secs);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// One end-to-end encrypted conversation with one contact.
+#[derive(uniffi::Object)]
+pub struct KuantumSession(Mutex<kp::Session>);
+
+#[derive(uniffi::Record)]
+pub struct IncomingSession {
+    pub session: Arc<KuantumSession>,
+    pub plaintext: Vec<u8>,
+}
+
+#[uniffi::export]
+impl KuantumSession {
+    /// Start a conversation from a bundle fetched from `GET /v1/users/{username}/keys`.
+    /// Verifies the bundle's signatures.
+    #[uniffi::constructor]
+    pub fn initiate(account: Arc<KuantumAccount>, bundle: Vec<u8>) -> Result<Arc<Self>> {
+        let bundle = kp::PreKeyBundle::decode(&bundle)?;
+        let session = kp::Session::initiate(&lock(&account.0), &bundle)?;
+        Ok(Arc::new(Self(Mutex::new(session))))
+    }
+
+    #[uniffi::constructor]
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self(Mutex::new(kp::Session::from_bytes(&bytes)?))))
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        lock(&self.0).to_bytes().to_vec()
+    }
+
+    pub fn remote_identity_key(&self) -> Vec<u8> {
+        lock(&self.0).remote_identity_key().to_vec()
+    }
+
+    /// Returns an encoded envelope ready to put in a SEND frame.
+    pub fn encrypt(&self, plaintext: Vec<u8>) -> Result<Vec<u8>> {
+        Ok(lock(&self.0).encrypt(&plaintext)?.encode())
+    }
+
+    /// Fails without changing state if the envelope is forged, replayed or malformed.
+    pub fn decrypt(&self, envelope: Vec<u8>) -> Result<Vec<u8>> {
+        let envelope = kp::Envelope::decode(&envelope)?;
+        Ok(lock(&self.0).decrypt(&envelope)?)
+    }
+}
+
+/// Bob's side: the first message from someone with no existing session (`is_prekey_envelope`).
+/// Consumes the one-time prekeys it used, so persist the account afterwards.
+#[uniffi::export]
+pub fn respond(account: Arc<KuantumAccount>, envelope: Vec<u8>) -> Result<IncomingSession> {
+    let envelope = kp::Envelope::decode(&envelope)?;
+    let (session, plaintext) = kp::Session::respond(&mut lock(&account.0), &envelope)?;
+    Ok(IncomingSession { session: Arc::new(KuantumSession(Mutex::new(session))), plaintext })
+}
+
+/// True if this envelope carries a PQXDH handshake (it may start a new session).
+#[uniffi::export]
+pub fn is_prekey_envelope(envelope: Vec<u8>) -> Result<bool> {
+    Ok(kp::Envelope::decode(&envelope)?.is_prekey())
+}
+
+/// The sender's identity key inside a prekey envelope, to compare with a stored contact key.
+#[uniffi::export]
+pub fn prekey_envelope_identity(envelope: Vec<u8>) -> Result<Option<Vec<u8>>> {
+    Ok(kp::Envelope::decode(&envelope)?.pqxdh.map(|h| h.identity_key.to_vec()))
+}
+
+/// An attachment encrypted with a fresh random key. Upload `blob`; send `key`, `digest` and the
+/// original size inside the end-to-end encrypted message.
+#[derive(uniffi::Record)]
+pub struct EncryptedAttachment {
+    pub blob: Vec<u8>,
+    pub key: Vec<u8>,
+    pub digest: Vec<u8>,
+}
+
+#[uniffi::export]
+pub fn encrypt_attachment(plaintext: Vec<u8>) -> EncryptedAttachment {
+    let enc = kp::encrypt_attachment(&plaintext);
+    EncryptedAttachment { blob: enc.blob, key: enc.key.to_vec(), digest: enc.digest.to_vec() }
+}
+
+/// Verifies the digest and decrypts; fails on any tampering.
+#[uniffi::export]
+pub fn decrypt_attachment(blob: Vec<u8>, key: Vec<u8>, digest: Vec<u8>, size: u64) -> Result<Vec<u8>> {
+    let key: [u8; 32] = key.try_into().map_err(|_| KuantumError::InvalidKey)?;
+    let digest: [u8; 32] = digest.try_into().map_err(|_| KuantumError::Malformed("digest".into()))?;
+    Ok(kp::decrypt_attachment(&blob, &key, &digest, size)?)
+}
+
+/// 60-digit safety number, formatted as 12 groups of 5 digits. Same result on both phones.
+#[uniffi::export]
+pub fn safety_number(
+    local_identity_key: Vec<u8>,
+    local_username: String,
+    remote_identity_key: Vec<u8>,
+    remote_username: String,
+) -> Result<String> {
+    let key = |k: Vec<u8>| <[u8; 32]>::try_from(k).map_err(|_| KuantumError::InvalidKey);
+    Ok(kp::safety_number(&key(local_identity_key)?, &local_username, &key(remote_identity_key)?, &remote_username))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mirrors what the Kotlin app will do, including persisting state through bytes.
+    #[test]
+    fn conversation_through_the_ffi_surface() {
+        let alice = KuantumAccount::create(2);
+        let bob = KuantumAccount::create(2);
+
+        // Server side, simplified: build a bundle from Bob's upload.
+        let up = kp::PreKeyUpload::decode(&bob.pre_key_upload()).unwrap();
+        let bundle = kp::PreKeyBundle {
+            identity_key: up.identity_key,
+            signed_pre_key: up.signed_pre_key,
+            kem_pre_key: up.one_time_kem_pre_keys[0].clone(),
+            one_time_pre_key: Some(up.one_time_pre_keys[0].clone()),
+        }
+        .encode();
+
+        let to_bob = KuantumSession::initiate(alice.clone(), bundle).unwrap();
+        let first = to_bob.encrypt(b"hello".to_vec()).unwrap();
+        assert!(is_prekey_envelope(first.clone()).unwrap());
+        assert_eq!(prekey_envelope_identity(first.clone()).unwrap(), Some(alice.identity_key()));
+
+        let incoming = respond(bob.clone(), first).unwrap();
+        assert_eq!(incoming.plaintext, b"hello");
+        let bob = KuantumAccount::from_bytes(bob.to_bytes()).unwrap();
+        let to_alice = KuantumSession::from_bytes(incoming.session.to_bytes()).unwrap();
+
+        let reply = to_alice.encrypt(b"hi".to_vec()).unwrap();
+        assert!(!is_prekey_envelope(reply.clone()).unwrap());
+        assert_eq!(to_bob.decrypt(reply.clone()).unwrap(), b"hi");
+        assert!(matches!(to_bob.decrypt(reply), Err(KuantumError::DecryptionFailed)));
+
+        let top_up = kp::PreKeyUpload::decode(&bob.top_up_upload(3, 4)).unwrap();
+        assert_eq!((top_up.one_time_pre_keys.len(), top_up.one_time_kem_pre_keys.len()), (3, 4));
+        let rotated = kp::PreKeyUpload::decode(&bob.rotate_signed_pre_key()).unwrap();
+        assert!(rotated.one_time_pre_keys.is_empty() && rotated.one_time_kem_pre_keys.is_empty());
+
+        let a = safety_number(alice.identity_key(), "alice".into(), bob.identity_key(), "bob".into()).unwrap();
+        let b = safety_number(bob.identity_key(), "bob".into(), alice.identity_key(), "alice".into()).unwrap();
+        assert_eq!(a, b);
+        assert!(matches!(KuantumSession::from_bytes(vec![1, 2, 3]), Err(KuantumError::Malformed(_))));
+
+        let photo = vec![42u8; 5000];
+        let enc = encrypt_attachment(photo.clone());
+        assert_eq!(decrypt_attachment(enc.blob.clone(), enc.key.clone(), enc.digest.clone(), 5000).unwrap(), photo);
+        assert!(decrypt_attachment(enc.blob, vec![0; 32], enc.digest, 5000).is_err());
+    }
+}

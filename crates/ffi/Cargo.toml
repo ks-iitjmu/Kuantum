@@ -1,0 +1,19 @@
+[package]
+name = "kuantum-ffi"
+version = "0.1.0"
+description = "Kotlin bindings (UniFFI) for kuantum-protocol"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "kuantum_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
+[dependencies]
+kuantum-protocol = { version = "0.1.0", path = "../protocol" }
+thiserror = "2.0.21"
+uniffi = { version = "0.32.2", features = ["cli"] }
