@@ -1,0 +1,20 @@
+[package]
+name = "kuantum-protocol"
+version = "0.1.0"
+description = "Post-quantum Signal-style end-to-end encryption (PQXDH + Double Ratchet) built on basic primitives"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Basic primitives only; the protocol itself is implemented in this crate.
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+ed25519-dalek = "3.0.0"
+getrandom = "0.4.3"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
+sha2 = "0.11.1"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+x25519-dalek = "3.0.0"
+zeroize = "1.9.1"
