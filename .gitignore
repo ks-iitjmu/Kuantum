@@ -1,0 +1,28 @@
+# Build output
+target/
+*.apk
+*.aab
+
+# Local data from running the server
+*.db
+*.db-*
+/attachments/
+
+# Secrets and per-developer config: never commit
+*service-account*.json
+*firebase-adminsdk*.json
+google-services.json
+*.pem
+!crates/server/tests/fixtures/*.pem
+*.jks
+*.keystore
+.env
+
+# Third-party reference designs used while building the UI (not ours to redistribute)
+docs/sample_ui/
+
+# Editors and OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
