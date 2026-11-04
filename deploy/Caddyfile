@@ -1,0 +1,15 @@
+# HTTPS for Kuantum. Caddy obtains and renews the Let's Encrypt certificate automatically.
+# The site address below is filled in by setup-server.sh.
+__DOMAIN__ {
+	# Attachments are up to 30 MiB (already encrypted, so no compression).
+	request_body {
+		max_size 32MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		-Server
+	}
+	# WebSocket upgrades (/v1/ws) are proxied transparently.
+	reverse_proxy 127.0.0.1:8080
+}

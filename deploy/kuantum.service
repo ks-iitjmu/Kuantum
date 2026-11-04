@@ -1,0 +1,39 @@
+[Unit]
+Description=Kuantum post-quantum chat server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=kuantum
+Group=kuantum
+EnvironmentFile=/etc/kuantum/kuantum.env
+ExecStart=/opt/kuantum/kuantum-server
+WorkingDirectory=/var/lib/kuantum
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+# Sandboxing: the server can only write its own data directory.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/kuantum
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
