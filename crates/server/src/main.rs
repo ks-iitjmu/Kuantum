@@ -45,7 +45,7 @@ async fn main() {
     });
 
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("failed to bind");
-    tracing::info!("listening on {addr} (database: {db_path})");
+    tracing::info!("Kuantum server {} listening on {addr} (database: {db_path})", env!("CARGO_PKG_VERSION"));
     axum::serve(listener, router(state))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

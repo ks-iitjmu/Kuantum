@@ -1,3 +1,4 @@
+import java.util.Properties
 import javax.inject.Inject
 
 plugins {
@@ -11,6 +12,13 @@ if (file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
 }
 
+// Release signing key, kept outside the repository. The properties file holds storeFile,
+// storePassword, keyAlias and keyPassword. Without it, release builds fall back to the debug key.
+val releaseSigning = file(
+    providers.gradleProperty("kuantum.signing")
+        .getOrElse("${System.getProperty("user.home")}/.config/kuantum/release-signing.properties"),
+).takeIf { it.exists() }?.let { f -> Properties().apply { f.inputStream().use(::load) } }
+
 android {
     namespace = "app.kuantum"
     compileSdk = 37
@@ -20,8 +28,19 @@ android {
         minSdk = 26
         targetSdk = 37
         versionCode = 1
-        versionName = "1.0"
+        versionName = "0.1.0-alpha.1"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+    }
+
+    signingConfigs {
+        if (releaseSigning != null) {
+            create("release") {
+                storeFile = file(releaseSigning.getProperty("storeFile"))
+                storePassword = releaseSigning.getProperty("storePassword")
+                keyAlias = releaseSigning.getProperty("keyAlias")
+                keyPassword = releaseSigning.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
@@ -36,8 +55,7 @@ android {
             // Set kuantum.server in gradle.properties to your deployed server (see deploy/README.md).
             val server = providers.gradleProperty("kuantum.server").getOrElse("https://kuantum.example.com")
             buildConfigField("String", "DEFAULT_SERVER", "\"$server\"")
-            // Demo builds are signed with the debug key so they install directly; use a real key for Play.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 

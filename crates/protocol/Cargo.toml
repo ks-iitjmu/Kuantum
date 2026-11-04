@@ -1,6 +1,6 @@
 [package]
 name = "kuantum-protocol"
-version = "0.1.0"
+version.workspace = true
 description = "Post-quantum Signal-style end-to-end encryption (PQXDH + Double Ratchet) built on basic primitives"
 edition.workspace = true
 license.workspace = true
