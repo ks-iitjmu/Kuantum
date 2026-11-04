@@ -1411,6 +1411,7 @@ dependencies = [
  "jsonwebtoken",
  "kuantum-protocol",
  "reqwest",
+ "rsa",
  "rusqlite",
  "serde",
  "serde_json",

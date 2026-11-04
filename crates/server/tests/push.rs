@@ -18,8 +18,18 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
-const PRIVATE_KEY: &str = include_str!("fixtures/test_service_account_key.pem");
-const PUBLIC_KEY: &str = include_str!("fixtures/test_service_account_pub.pem");
+/// A fresh RSA key pair for each run, standing in for a Google service-account key.
+/// Generated at runtime so no private key is ever stored in the repository.
+fn test_key_pair() -> &'static (String, String) {
+    use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
+    static KEYS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let private_pem = private.to_pkcs8_pem(LineEnding::LF).unwrap().to_string();
+        let public_pem = private.to_public_key().to_public_key_pem(LineEnding::LF).unwrap();
+        (private_pem, public_pem)
+    })
+}
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -39,7 +49,7 @@ async fn fake_token(
     let assertion = form.iter().find(|(k, _)| k == "assertion").map(|(_, v)| v.clone()).unwrap_or_default();
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_audience(&[google.audience.lock().unwrap().clone()]);
-    let key = DecodingKey::from_rsa_pem(PUBLIC_KEY.as_bytes()).unwrap();
+    let key = DecodingKey::from_rsa_pem(test_key_pair().1.as_bytes()).unwrap();
     let claims = jsonwebtoken::decode::<Value>(&assertion, &key, &validation).map(|d| d.claims);
     match (grant, claims) {
         (Some("urn:ietf:params:oauth:grant-type:jwt-bearer"), Ok(c))
@@ -169,7 +179,7 @@ async fn offline_recipients_get_content_free_wake_ups() {
         "type": "service_account",
         "project_id": "kuantum-test",
         "client_email": "kuantum@test.iam.gserviceaccount.com",
-        "private_key": PRIVATE_KEY,
+        "private_key": test_key_pair().0,
         "token_uri": format!("http://{google_host}/token"),
     });
     let push = Push::new(&service_account.to_string(), &format!("http://{google_host}")).unwrap();

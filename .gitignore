@@ -14,7 +14,6 @@ dist/
 *firebase-adminsdk*.json
 google-services.json
 *.pem
-!crates/server/tests/fixtures/*.pem
 *.jks
 *.keystore
 .env
