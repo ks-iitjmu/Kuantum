@@ -48,6 +48,7 @@ fun HomeScreen(
     openChat: (String) -> Unit,
     openProfile: (String) -> Unit,
     openPrivacy: () -> Unit,
+    openEditProfile: () -> Unit,
 ) {
     var tab by rememberSaveable { mutableStateOf(Tab.Chats) }
     var newChat by rememberSaveable { mutableStateOf(false) }
@@ -79,7 +80,7 @@ fun HomeScreen(
                 when (current) {
                     Tab.Chats -> ChatsTab(messenger, chats, onOpen = openChat, onNew = { newChat = true })
                     Tab.Contacts -> ContactsTab(messenger, onOpen = openProfile, onNew = { newChat = true })
-                    Tab.Settings -> SettingsTab(container, messenger, openPrivacy = openPrivacy)
+                    Tab.Settings -> SettingsTab(container, messenger, openPrivacy = openPrivacy, openEditProfile = openEditProfile)
                 }
             }
         }

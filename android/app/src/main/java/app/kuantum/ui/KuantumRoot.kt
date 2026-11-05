@@ -42,6 +42,7 @@ import app.kuantum.ui.home.HomeScreen
 import app.kuantum.ui.onboarding.SplashScreen
 import app.kuantum.ui.onboarding.WelcomeScreen
 import app.kuantum.ui.profile.ContactProfileScreen
+import app.kuantum.ui.settings.EditProfileScreen
 import app.kuantum.ui.settings.PrivacyScreen
 import app.kuantum.ui.theme.KuantumTheme
 import app.kuantum.ui.theme.isDark
@@ -121,6 +122,7 @@ private fun MainNavigation(container: AppContainer, messenger: Messenger, pendin
                 openChat = { nav.navigate("chat/$it") },
                 openProfile = { nav.navigate("profile/$it") },
                 openPrivacy = { nav.navigate("privacy") },
+                openEditProfile = { nav.navigate("editProfile") },
             )
         }
         composable("chat/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) { entry ->
@@ -134,6 +136,7 @@ private fun MainNavigation(container: AppContainer, messenger: Messenger, pendin
             })
         }
         composable("privacy") { PrivacyScreen(messenger, onBack = { nav.popBackStack() }) }
+        composable("editProfile") { EditProfileScreen(messenger, onBack = { nav.popBackStack() }) }
     }
 }
 

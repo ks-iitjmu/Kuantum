@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -46,7 +47,9 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import app.kuantum.BuildConfig
 import app.kuantum.core.ApiException
+import app.kuantum.core.Profile
 import app.kuantum.core.AppContainer
 import app.kuantum.ui.components.MadeWithLove
 import app.kuantum.ui.components.SpinningShape
@@ -58,6 +61,7 @@ private val UsernamePattern = Regex("^[a-z][a-z0-9_.]{2,31}$")
 fun WelcomeScreen(container: AppContainer) {
     val colors = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
+    var name by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var server by remember { mutableStateOf(container.defaultServer) }
     var showServer by remember { mutableStateOf(false) }
@@ -70,12 +74,15 @@ fun WelcomeScreen(container: AppContainer) {
         busy = true
         error = null
         scope.launch {
-            runCatching { container.register(server, username) }.onFailure { e ->
+            runCatching {
+                container.register(server, username)
+                if (name.isNotBlank()) container.messenger.value?.updateProfile(name, "", null, null)
+            }.onFailure { e ->
                 android.util.Log.w("Welcome", "registration failed", e)
                 error = when {
                     e is ApiException && e.status == 409 -> "@$username is taken. Try another one."
                     e is ApiException -> e.message
-                    else -> "Can't reach the server. Check the address and your connection."
+                    else -> "Couldn't connect. Check your internet connection and try again."
                 }
                 busy = false
             }
@@ -93,12 +100,12 @@ fun WelcomeScreen(container: AppContainer) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Spacer(Modifier.height(36.dp))
-        // Hero: a lock inside an expressive cookie, orbited by smaller shapes.
+        // Hero: a lock inside an expressive cookie, with two matching shapes on opposite corners.
         Box(Modifier.size(240.dp), contentAlignment = Alignment.Center) {
             SpinningShape(MaterialShapes.Cookie12Sided, colors.primaryContainer, 190.dp)
-            SpinningShape(MaterialShapes.Clover4Leaf, colors.tertiaryContainer, 64.dp,
-                Modifier.align(Alignment.TopEnd).offset(x = (-8).dp, y = 10.dp), periodMs = 9_000)
-            SpinningShape(MaterialShapes.Sunny, colors.secondaryContainer, 48.dp,
+            SpinningShape(MaterialShapes.Sunny, colors.secondaryContainer, 52.dp,
+                Modifier.align(Alignment.TopEnd).offset(x = (-16).dp, y = 12.dp), periodMs = 12_000)
+            SpinningShape(MaterialShapes.Sunny, colors.secondaryContainer, 52.dp,
                 Modifier.align(Alignment.BottomStart).offset(x = 16.dp, y = (-12).dp), periodMs = 12_000)
             Box(
                 Modifier.size(96.dp).clip(MaterialShapes.Cookie9Sided.toShape()).background(colors.primary),
@@ -109,7 +116,7 @@ fun WelcomeScreen(container: AppContainer) {
         Text("Welcome to Kuantum", style = MaterialTheme.typography.headlineLarge, textAlign = TextAlign.Center)
         Spacer(Modifier.height(10.dp))
         Text(
-            "Chats protected by the Signal protocol with post-quantum ML-KEM, so they stay private even against future quantum computers.",
+            "Your conversations stay between you and the people you talk to.",
             style = MaterialTheme.typography.bodyLarge,
             color = colors.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -117,12 +124,25 @@ fun WelcomeScreen(container: AppContainer) {
         Spacer(Modifier.height(32.dp))
 
         OutlinedTextField(
+            value = name,
+            onValueChange = { name = it.take(Profile.MAX_NAME) },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Your name") },
+            leadingIcon = { Icon(Icons.Rounded.Person, contentDescription = null) },
+            supportingText = { Text("Shown to the people you chat with") },
+            singleLine = true,
+            shape = MaterialTheme.shapes.large,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words, imeAction = ImeAction.Next),
+            enabled = !busy,
+        )
+        Spacer(Modifier.height(4.dp))
+        OutlinedTextField(
             value = username,
             onValueChange = { username = it.lowercase().filter { c -> c.isLetterOrDigit() || c == '_' || c == '.' }.take(32) },
             modifier = Modifier.fillMaxWidth(),
             label = { Text("Choose a username") },
             leadingIcon = { Icon(Icons.Rounded.AlternateEmail, contentDescription = null) },
-            supportingText = { Text("3–32 characters: a–z, 0–9, _ or .  Starts with a letter.") },
+            supportingText = { Text("How people find you. Letters, numbers, _ and .") },
             singleLine = true,
             shape = MaterialTheme.shapes.large,
             isError = username.isNotEmpty() && !valid,
@@ -136,22 +156,25 @@ fun WelcomeScreen(container: AppContainer) {
             enabled = !busy,
         )
 
-        AnimatedVisibility(showServer) {
+        // Choosing another server is only for development builds.
+        if (BuildConfig.DEBUG) AnimatedVisibility(showServer) {
             OutlinedTextField(
                 value = server,
                 onValueChange = { server = it.trim() },
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                 label = { Text("Server address") },
                 leadingIcon = { Icon(Icons.Rounded.Dns, contentDescription = null) },
-                supportingText = { Text("Local testing: run `adb reverse tcp:8080 tcp:8080`, or use http://<your PC's LAN IP>:8080") },
+                supportingText = { Text("Local testing: adb reverse tcp:8080 tcp:8080") },
                 singleLine = true,
                 shape = MaterialTheme.shapes.large,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                 enabled = !busy,
             )
         }
-        TextButton(onClick = { showServer = !showServer }, modifier = Modifier.align(Alignment.Start)) {
-            Text(if (showServer) "Hide server settings" else "Server settings")
+        if (BuildConfig.DEBUG) {
+            TextButton(onClick = { showServer = !showServer }, modifier = Modifier.align(Alignment.Start)) {
+                Text(if (showServer) "Hide server settings" else "Server settings")
+            }
         }
 
         error?.let {
@@ -171,18 +194,11 @@ fun WelcomeScreen(container: AppContainer) {
             if (busy) {
                 LoadingIndicator(Modifier.size(32.dp), color = colors.onPrimary)
                 Spacer(Modifier.size(12.dp))
-                Text("Generating your keys…", style = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight))
+                Text("Setting things up…", style = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight))
             } else {
-                Text("Create account", style = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight))
+                Text("Get started", style = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight))
             }
         }
-        Spacer(Modifier.height(12.dp))
-        Text(
-            "Your private keys are generated on this phone and never leave it.",
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-        )
         Spacer(Modifier.weight(1f, fill = false).height(32.dp))
         Column(Modifier.padding(vertical = 24.dp), verticalArrangement = Arrangement.Center) { MadeWithLove() }
     }

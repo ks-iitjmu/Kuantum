@@ -57,7 +57,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
@@ -113,7 +113,6 @@ import app.kuantum.core.Messenger
 import app.kuantum.core.Status
 import app.kuantum.ui.components.Avatar
 import app.kuantum.ui.components.MorphShape
-import app.kuantum.ui.components.VerifiedBadge
 import app.kuantum.ui.formatDay
 import app.kuantum.ui.formatTime
 import app.kuantum.ui.home.StatusIcon
@@ -218,8 +217,9 @@ fun ChatScreen(messenger: Messenger, chat: String, onBack: () -> Unit, onOpenPro
     Box(Modifier.fillMaxSize().background(colors.background)) {
         Column(Modifier.fillMaxSize().imePadding().blur(blur.dp)) {
             ChatTopBar(
-                name = chat,
-                verified = contact?.verified == true,
+                username = chat,
+                name = contact?.displayName ?: chat,
+                photo = contact?.profile?.photo,
                 typing = typing.containsKey(chat),
                 onBack = onBack,
                 onOpenProfile = onOpenProfile,
@@ -284,7 +284,7 @@ fun ChatScreen(messenger: Messenger, chat: String, onBack: () -> Unit, onOpenPro
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("Clear chat history?") },
-            text = { Text("Messages with @$chat are deleted from this phone. Your encrypted session stays intact.") },
+            text = { Text("All messages with ${contact?.displayName ?: chat} will be deleted from this phone.") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmClear = false
@@ -298,8 +298,9 @@ fun ChatScreen(messenger: Messenger, chat: String, onBack: () -> Unit, onOpenPro
 
 @Composable
 private fun ChatTopBar(
+    username: String,
     name: String,
-    verified: Boolean,
+    photo: ByteArray?,
     typing: Boolean,
     onBack: () -> Unit,
     onOpenProfile: () -> Unit,
@@ -317,24 +318,12 @@ private fun ChatTopBar(
                 Modifier.weight(1f).clip(RoundedCornerShape(20.dp)).clickable(onClick = onOpenProfile).padding(horizontal = 6.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Avatar(name, 42.dp)
+                Avatar(username, 42.dp, name = name, photo = photo)
                 Spacer(Modifier.width(12.dp))
                 Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (verified) {
-                            Spacer(Modifier.width(4.dp))
-                            VerifiedBadge()
-                        }
-                    }
-                    if (typing) {
+                    Text(name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    AnimatedVisibility(typing) {
                         Text("typing…", style = MaterialTheme.typography.labelMedium, color = colors.primary)
-                    } else {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.Lock, contentDescription = null, tint = colors.primary, modifier = Modifier.size(12.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("end-to-end encrypted", style = MaterialTheme.typography.labelMedium, color = colors.primary)
-                        }
                     }
                 }
             }
@@ -342,8 +331,8 @@ private fun ChatTopBar(
                 IconButton(onClick = { overflow = true }) { Icon(Icons.Rounded.MoreVert, contentDescription = "More") }
                 DropdownMenu(expanded = overflow, onDismissRequest = { overflow = false }, shape = RoundedCornerShape(20.dp)) {
                     DropdownMenuItem(
-                        text = { Text("Verify safety number") },
-                        leadingIcon = { Icon(Icons.Rounded.Shield, contentDescription = null) },
+                        text = { Text("View profile") },
+                        leadingIcon = { Icon(Icons.Rounded.Person, contentDescription = null) },
                         onClick = { overflow = false; onOpenProfile() },
                     )
                     DropdownMenuItem(
@@ -408,7 +397,7 @@ private fun MessageBubble(
                 Column(Modifier.width(IntrinsicSize.Min)) {
                     m.replyPreview?.let { Box(Modifier.padding(start = 10.dp, end = 10.dp, top = 8.dp)) { ReplyQuote(it, content) } }
                     Box(Modifier.padding(4.dp)) {
-                        AttachmentImage(messenger, m, shape = RoundedCornerShape(18.dp), onOpen = onOpenImage)
+                        AttachmentImage(messenger, m, shape = RoundedCornerShape(18.dp), onOpen = onOpenImage, onLongClick = openMenu)
                     }
                     if (m.body.isNotBlank()) {
                         Text(m.body, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp))
@@ -417,7 +406,7 @@ private fun MessageBubble(
             } else {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
                     m.replyPreview?.let { ReplyQuote(it, content) }
-                    if (attachment != null) AttachmentFile(messenger, m, content)
+                    if (attachment != null) AttachmentFile(messenger, m, content, onLongClick = openMenu)
                     if (m.body.isNotBlank()) Text(m.body, style = MaterialTheme.typography.bodyLarge)
                 }
             }

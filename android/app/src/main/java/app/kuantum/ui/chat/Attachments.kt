@@ -8,7 +8,7 @@ import android.util.LruCache
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
@@ -104,7 +104,7 @@ private fun rememberThumbnail(message: Message): ImageBitmap? = remember(message
 
 /** Photo inside a bubble: blurred preview → progress → the decrypted image. */
 @Composable
-fun AttachmentImage(messenger: Messenger, message: Message, shape: Shape, onOpen: () -> Unit) {
+fun AttachmentImage(messenger: Messenger, message: Message, shape: Shape, onOpen: () -> Unit, onLongClick: () -> Unit) {
     val attachment = message.attachment ?: return
     val image = rememberDecryptedImage(messenger, message, maxSide = 900)
     val thumbnail = rememberThumbnail(message)
@@ -121,7 +121,8 @@ fun AttachmentImage(messenger: Messenger, message: Message, shape: Shape, onOpen
             .aspectRatio(ratio)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-            .clickable {
+            // Tap opens (or downloads); a long press goes to the message menu like the rest of the bubble.
+            .combinedClickable(onLongClick = onLongClick) {
                 when (attachment.state) {
                     AttachmentState.READY -> onOpen()
                     AttachmentState.REMOTE, AttachmentState.FAILED -> if (!message.outgoing) messenger.download(message)
@@ -144,7 +145,7 @@ fun AttachmentImage(messenger: Messenger, message: Message, shape: Shape, onOpen
 
 /** File card inside a bubble. */
 @Composable
-fun AttachmentFile(messenger: Messenger, message: Message, contentColor: Color) {
+fun AttachmentFile(messenger: Messenger, message: Message, contentColor: Color, onLongClick: () -> Unit) {
     val attachment = message.attachment ?: return
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -156,7 +157,7 @@ fun AttachmentFile(messenger: Messenger, message: Message, contentColor: Color) 
         Modifier
             .widthIn(min = 200.dp, max = 260.dp)
             .clip(MaterialTheme.shapes.medium)
-            .clickable {
+            .combinedClickable(onLongClick = onLongClick) {
                 when (attachment.state) {
                     AttachmentState.READY -> scope.launch { openExternally(context, messenger, message) }
                     AttachmentState.REMOTE, AttachmentState.FAILED -> if (!message.outgoing) messenger.download(message)

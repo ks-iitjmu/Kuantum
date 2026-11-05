@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -44,9 +43,10 @@ import androidx.compose.ui.unit.dp
  */
 @Composable
 fun ProfileScaffold(
+    username: String,
     name: String,
     subtitle: String,
-    verified: Boolean,
+    photo: ByteArray?,
     fabIcon: ImageVector,
     fabDescription: String,
     onFab: () -> Unit,
@@ -80,22 +80,16 @@ fun ProfileScaffold(
                     actions()
                 }
                 Box(Modifier.fillMaxWidth().padding(top = 4.dp), contentAlignment = Alignment.Center) {
-                    Avatar(name, 120.dp, polygon = MaterialShapes.Cookie12Sided)
+                    Avatar(username, 128.dp, name = name, photo = photo, polygon = MaterialShapes.Cookie12Sided)
                 }
                 Column(Modifier.padding(start = 24.dp, end = 96.dp, top = 20.dp, bottom = 52.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            name,
-                            style = MaterialTheme.typography.headlineLarge,
-                            color = colors.onSecondaryContainer,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (verified) {
-                            Spacer(Modifier.width(6.dp))
-                            VerifiedBadge(size = 22.dp)
-                        }
-                    }
+                    Text(
+                        name,
+                        style = MaterialTheme.typography.headlineLarge,
+                        color = colors.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     Text(subtitle, style = MaterialTheme.typography.titleSmall, color = colors.onSecondaryContainer.copy(alpha = 0.7f))
                 }
             }
@@ -121,7 +115,3 @@ fun ProfileScaffold(
         }
     }
 }
-
-/** First 16 bytes of a key as grouped hex, for display. */
-fun ByteArray.fingerprint(): String =
-    take(16).joinToString("") { "%02x".format(it) }.chunked(4).joinToString(" ")

@@ -26,7 +26,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
@@ -60,14 +59,15 @@ import app.kuantum.core.Messenger
 import app.kuantum.core.Status
 import app.kuantum.ui.components.Avatar
 import app.kuantum.ui.components.SpinningShape
-import app.kuantum.ui.components.VerifiedBadge
 import app.kuantum.ui.formatListTime
 
 @Composable
 fun ChatsTab(messenger: Messenger, chats: List<ChatSummary>, onOpen: (String) -> Unit, onNew: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     val typing by messenger.typing.collectAsStateWithLifecycle()
-    val visible = if (query.isBlank()) chats else chats.filter { it.username.contains(query.trim(), ignoreCase = true) }
+    val visible = if (query.isBlank()) chats else chats.filter {
+        it.username.contains(query.trim(), ignoreCase = true) || it.displayName.contains(query.trim(), ignoreCase = true)
+    }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         TabHeader(title = "Chats", messenger = messenger, actionLabel = "New", onAction = onNew)
@@ -108,7 +108,7 @@ private fun ChatRow(chat: ChatSummary, isTyping: Boolean, index: Int, count: Int
         shapes = ListItemDefaults.segmentedShapes(index, count),
         modifier = modifier,
         colors = ListItemDefaults.segmentedColors(containerColor = colors.surfaceContainerLowest),
-        leadingContent = { Avatar(chat.username, 52.dp) },
+        leadingContent = { Avatar(chat.username, 52.dp, name = chat.displayName, photo = chat.photo) },
         supportingContent = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 when {
@@ -143,13 +143,7 @@ private fun ChatRow(chat: ChatSummary, isTyping: Boolean, index: Int, count: Int
             }
         },
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(chat.username, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (chat.verified) {
-                Spacer(Modifier.width(4.dp))
-                VerifiedBadge()
-            }
-        }
+        Text(chat.displayName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -167,17 +161,20 @@ fun StatusIcon(status: Int, modifier: Modifier = Modifier) {
     Icon(icon, contentDescription = null, tint = tint, modifier = modifier)
 }
 
-/** Header from the sample: big title on the left, pill "+ New" button on the right. */
+/**
+ * Header of every tab (from the sample): big title on the left, optional pill button on the
+ * right. A small status line appears only while the app is offline or reconnecting.
+ */
 @Composable
-fun TabHeader(title: String, messenger: Messenger, actionLabel: String?, onAction: () -> Unit) {
+fun TabHeader(title: String, messenger: Messenger, actionLabel: String? = null, onAction: () -> Unit = {}) {
     val connection by messenger.connection.collectAsStateWithLifecycle()
     Row(
-        Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+        Modifier.fillMaxWidth().heightIn(min = 72.dp).padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.headlineLarge)
-            ConnectionLine(connection)
+            AnimatedVisibility(connection != ConnectionState.ONLINE) { ConnectionLine(connection) }
         }
         if (actionLabel != null) {
             Button(
@@ -197,22 +194,13 @@ fun TabHeader(title: String, messenger: Messenger, actionLabel: String?, onActio
 private fun ConnectionLine(state: ConnectionState) {
     val colors = MaterialTheme.colorScheme
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(22.dp)) {
-        when (state) {
-            ConnectionState.ONLINE -> {
-                Icon(Icons.Rounded.Lock, contentDescription = null, tint = colors.primary, modifier = Modifier.size(14.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Post-quantum end-to-end encrypted", style = MaterialTheme.typography.labelMedium, color = colors.primary)
-            }
-            else -> {
-                LoadingIndicator(Modifier.size(20.dp), color = colors.onSurfaceVariant)
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    if (state == ConnectionState.CONNECTING) "Connecting…" else "Waiting for network…",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.onSurfaceVariant,
-                )
-            }
-        }
+        LoadingIndicator(Modifier.size(20.dp), color = colors.onSurfaceVariant)
+        Spacer(Modifier.width(4.dp))
+        Text(
+            if (state == ConnectionState.OFFLINE) "Waiting for network…" else "Connecting…",
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.onSurfaceVariant,
+        )
     }
 }
 

@@ -3,8 +3,6 @@ package app.kuantum.ui.home
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -13,7 +11,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.KeyboardActions
@@ -39,17 +36,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.kuantum.core.Messenger
 import app.kuantum.ui.components.Avatar
-import app.kuantum.ui.components.VerifiedBadge
 import kotlinx.coroutines.launch
 
 @Composable
@@ -60,7 +56,7 @@ fun ContactsTab(messenger: Messenger, onOpen: (String) -> Unit, onNew: () -> Uni
         if (contacts.isEmpty()) {
             EmptyState(
                 title = "No contacts yet",
-                body = "People you chat with show up here, along with their safety numbers.",
+                body = "People you chat with show up here.",
                 action = "Add someone",
                 onAction = onNew,
             )
@@ -74,22 +70,18 @@ fun ContactsTab(messenger: Messenger, onOpen: (String) -> Unit, onNew: () -> Uni
                         onClick = { onOpen(contact.username) },
                         shapes = ListItemDefaults.segmentedShapes(index, contacts.size),
                         colors = ListItemDefaults.segmentedColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest),
-                        leadingContent = { Avatar(contact.username, 44.dp) },
+                        leadingContent = { Avatar(contact.username, 48.dp, name = contact.displayName, photo = contact.profile?.photo) },
                         supportingContent = {
                             Text(
-                                if (contact.verified) "Safety number verified" else "Not verified yet",
+                                contact.profile?.about?.takeIf { it.isNotBlank() } ?: "@${contact.username}",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         },
                         modifier = Modifier.animateItem(),
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("@${contact.username}", style = MaterialTheme.typography.titleMedium)
-                            if (contact.verified) {
-                                Spacer(Modifier.width(4.dp))
-                                VerifiedBadge()
-                            }
-                        }
+                        Text(contact.displayName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -114,7 +106,7 @@ fun NewChatSheet(messenger: Messenger, onDismiss: () -> Unit, onStarted: (String
         scope.launch {
             messenger.startChat(name)
                 .onSuccess { onStarted(name) }
-                .onFailure { error = if (it is IllegalArgumentException) it.message else "Couldn't reach the server." }
+                .onFailure { error = if (it is IllegalArgumentException) it.message else "Couldn't connect. Try again." }
             busy = false
         }
     }
@@ -126,7 +118,7 @@ fun NewChatSheet(messenger: Messenger, onDismiss: () -> Unit, onStarted: (String
         ) {
             Text("New chat", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "We'll fetch their public keys and set up a post-quantum encrypted session.",
+                "Enter the username of the person you want to message.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -150,7 +142,7 @@ fun NewChatSheet(messenger: Messenger, onDismiss: () -> Unit, onStarted: (String
                 modifier = Modifier.fillMaxWidth().height(ButtonDefaults.MediumContainerHeight),
             ) {
                 if (busy) LoadingIndicator(Modifier.size(28.dp), color = MaterialTheme.colorScheme.onPrimary)
-                else Text("Start encrypted chat", style = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight))
+                else Text("Start chat", style = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight))
             }
         }
     }

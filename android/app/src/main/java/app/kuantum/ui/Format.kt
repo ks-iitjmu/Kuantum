@@ -39,3 +39,8 @@ fun formatDay(date: LocalDate): String {
         else -> date.format(dayFormat)
     }
 }
+
+private val birthdayFormat = DateTimeFormatter.ofPattern("d MMMM yyyy", Locale.getDefault())
+
+/** "12 March 2001" for profiles. */
+fun formatBirthday(date: LocalDate): String = date.format(birthdayFormat)
