@@ -118,12 +118,18 @@ The universal release APK is about 10 MB, mostly SQLCipher's native library stor
 
 | Screen | Highlights |
 |---|---|
-| Loading | Morphing `LoadingIndicator`, "Made with ♥ by Kunal Sharma" |
-| Welcome | Generates keys on the phone, registers, uploads prekeys |
-| Chats / Contacts | Segmented list, avatars in Material shapes, unread badges, ticks, typing |
+| Loading | App icon springs in, "Made with ♥ by Kunal Sharma" |
+| Welcome | Name and username; generates keys on the phone, registers, uploads prekeys |
+| Chats / Contacts | Segmented list, profile photos in Material shapes, unread badges, ticks, typing |
 | Chat | Grouped bubbles, day chips, replies, blurred long-press menu, morphing send button |
-| Profile | Safety number grid, mark as verified |
-| Settings | Connected toggle-button theme picker, dynamic colour, privacy screen, delete account |
+| Contact profile | Photo, name, about, birthday |
+| Settings | Profile card, connected toggle-button theme picker, dynamic colour, delete account |
+| Edit profile | Photo (square-cropped, ≤ 36 KB), name, about, birthday picker |
+| Privacy and Security | All technical detail: encryption overview, identity key, server, prekeys, safety numbers with *mark as verified* |
+
+Profiles travel end-to-end encrypted as a `profile` payload inside a normal envelope. They're sent to
+every contact you've written to, and again whenever you change your profile, and they're marked as
+delivered only once the server confirms. The server can't tell them apart from messages.
 
 Under the hood:
 

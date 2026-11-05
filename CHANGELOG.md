@@ -3,6 +3,37 @@
 All notable changes to Kuantum. Versions follow [Semantic Versioning](https://semver.org/);
 pre-releases are tagged `-alpha.N` / `-beta.N`.
 
+## 0.1.0-alpha.2 - 2026-11-05
+
+App-only update: the server and wire protocol are unchanged, so alpha.1 servers keep working.
+Installs over alpha.1 and keeps your chats.
+
+### Profiles
+- **Profile photo, name, about and birthday,** edited from a new *Edit profile* screen (Settings).
+  Sign-up now also asks for your name.
+- **Shared end-to-end encrypted,** as a message, with everyone you've written to, and sent again
+  whenever you edit it. The server never sees it.
+- **Names and photos everywhere:** chats, contacts, the chat header, contact profiles and notifications.
+
+### Cleaner app
+- **Technical details moved to Settings › Privacy and Security,** which now holds the encryption
+  overview, your identity key and server, prekey status, and every contact's safety number with the
+  *Mark as verified* switch. Other screens no longer show encryption labels, keys or safety numbers.
+- **Loading screen** shows the app icon instead of morphing shapes.
+- **Uniform layout:** all tabs share one header; settings, profile and privacy rows use the same
+  rounded, segmented groups as the chat list, with icons in Material shapes.
+- **Welcome screen:** matching corner shapes; server settings only in development builds.
+
+### Fixes
+- **Long-pressing a photo or file** now opens the message menu (reply, copy, delete) instead of
+  opening the attachment.
+- **Theme picker labels** no longer get cut off.
+
+### Under the hood
+- **Database schema v3:** a `profiles` table, migrated automatically on first launch.
+- **Push-test key:** the server's push tests generate their RSA key at runtime; no key files are
+  kept in the repository.
+
 ## 0.1.0-alpha.1 - 2026-11-04
 
 First alpha. Expect breaking changes before 1.0, including to the wire format and database.
