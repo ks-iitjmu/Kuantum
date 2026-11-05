@@ -91,6 +91,22 @@ object Media {
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
     }
 
+    /** Centre-cropped square JPEG for a profile photo, small enough to travel inside a message. */
+    fun profilePhoto(resolver: ContentResolver, uri: Uri): ByteArray? {
+        val bitmap = decode(resolver, uri, 1024) ?: return null
+        val side = minOf(bitmap.width, bitmap.height)
+        val square = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
+        var out: ByteArray? = null
+        for ((size, quality) in listOf(384 to 82, 320 to 75, 256 to 70, 192 to 65)) {
+            val scaled = Bitmap.createScaledBitmap(square, minOf(size, side), minOf(size, side), true)
+            out = scaled.jpeg(quality).also { if (scaled !== square) scaled.recycle() }
+            if (out.size <= Profile.MAX_PHOTO_BYTES) break
+        }
+        if (square !== bitmap) square.recycle()
+        bitmap.recycle()
+        return out?.takeIf { it.size <= Profile.MAX_PHOTO_BYTES }
+    }
+
     private fun sampleSize(w: Int, h: Int, maxSide: Int): Int {
         var sample = 1
         while (max(w, h) / (sample * 2) >= maxSide) sample *= 2

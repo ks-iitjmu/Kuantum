@@ -17,6 +17,9 @@ sealed interface Payload {
     data class Receipt(val status: Int, val ids: List<String>) : Payload
     data object Typing : Payload
 
+    /** The sender's name, about, birthday and photo, sent to the people they chat with. */
+    data class ProfileUpdate(val profile: Profile) : Payload
+
     /** Everything needed to fetch and decrypt an attachment; only ever sent end-to-end encrypted. */
     class AttachmentRef(
         val id: String,
@@ -60,6 +63,14 @@ sealed interface Payload {
         }
         is Receipt -> JSONObject().put("type", "receipt").put("status", status).put("ids", JSONArray(ids))
         Typing -> JSONObject().put("type", "typing")
+        is ProfileUpdate -> JSONObject().put("type", "profile")
+            .put("name", profile.name)
+            .put("about", profile.about)
+            .put("updatedAt", profile.updatedAt)
+            .apply {
+                profile.birthday?.let { put("birthday", it) }
+                profile.photo?.let { put("photo", it.b64()) }
+            }
     }.toString().encodeToByteArray()
 
     companion object {
@@ -89,6 +100,15 @@ sealed interface Payload {
                     Receipt(json.getInt("status"), List(ids.length()) { ids.getString(it) })
                 }
                 "typing" -> Typing
+                "profile" -> ProfileUpdate(
+                    Profile(
+                        name = json.getString("name").take(Profile.MAX_NAME),
+                        about = json.optString("about").take(Profile.MAX_ABOUT),
+                        birthday = json.optString("birthday").takeIf { Profile.isValidBirthday(it) },
+                        photo = json.optString("photo").ifEmpty { null }?.unb64()?.takeIf { it.size <= Profile.MAX_PHOTO_BYTES },
+                        updatedAt = json.getLong("updatedAt"),
+                    ),
+                )
                 else -> null
             }
         }.getOrNull()

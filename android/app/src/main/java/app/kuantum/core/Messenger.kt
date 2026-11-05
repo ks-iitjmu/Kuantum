@@ -100,6 +100,8 @@ class Messenger(
     private val drained = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     private val nextSeq = AtomicLong(System.currentTimeMillis() * 1000)
     private val lastTypingSent = HashMap<String, Long>()
+    /** client seq -> (contact, version of our profile) for profile shares the server hasn't confirmed. */
+    private val profileSends = java.util.concurrent.ConcurrentHashMap<Long, Pair<String, Long>>()
     @Volatile private var socket: WebSocket? = null
     private var job: Job? = null
 
@@ -305,6 +307,14 @@ class Messenger(
         scope.launch { sendControl(chat, Payload.Typing, ephemeral = true) }
     }
 
+    /** Saves our profile and sends it to everyone we've chatted with. */
+    fun updateProfile(name: String, about: String, birthday: String?, photo: ByteArray?) {
+        scope.launch {
+            db.saveProfile(username, Profile(name.trim(), about.trim(), birthday, photo, System.currentTimeMillis()))
+            shareProfile()
+        }
+    }
+
     suspend fun keyCounts(): Pair<Int, Int> = api.keyCounts()
 
     suspend fun rotateSignedPreKey() {
@@ -380,6 +390,8 @@ class Messenger(
                 AttachmentState.DOWNLOADING -> download(message)
             }
         }
+        profileSends.clear() // unconfirmed shares from the last connection are sent again
+        runCatching { shareProfile() }.onFailure { Log.w(TAG, "profile share failed", it) }
         runCatching { maintainKeys() }.onFailure { Log.w(TAG, "key maintenance failed", it) }
     }
 
@@ -394,8 +406,9 @@ class Messenger(
     private suspend fun handle(frame: ServerFrame) {
         when (frame) {
             is ServerFrame.Message -> receive(frame)
-            is ServerFrame.Sent -> db.markSent(frame.clientSeq)
-            is ServerFrame.Error -> db.markFailed(frame.clientSeq)
+            is ServerFrame.Sent -> profileSends.remove(frame.clientSeq)?.let { (chat, version) -> db.setProfileShared(chat, version) }
+                ?: db.markSent(frame.clientSeq)
+            is ServerFrame.Error -> profileSends.remove(frame.clientSeq) ?: db.markFailed(frame.clientSeq)
             ServerFrame.QueueEmpty -> drained.tryEmit(Unit)
         }
     }
@@ -416,6 +429,7 @@ class Messenger(
             is Payload.Text -> onText(m.from, payload, m.sentAtMs)
             is Payload.Receipt -> db.applyReceipt(m.from, payload.ids, payload.status)
             Payload.Typing -> onTyping(m.from)
+            is Payload.ProfileUpdate -> db.saveProfile(m.from, payload.profile)
             null -> Unit
         }
         if (stored) {
@@ -437,7 +451,7 @@ class Messenger(
             sendControl(from, Payload.Receipt(Status.READ, listOf(p.id)), ephemeral = false)
         } else {
             sendControl(from, Payload.Receipt(Status.DELIVERED, listOf(p.id)), ephemeral = false)
-            if (!inForeground) notifier.show(from, db.unreadBodies(from))
+            if (!inForeground) notifier.show(from, db.contact(from)?.displayName ?: from, db.unreadBodies(from))
         }
     }
 
@@ -478,7 +492,7 @@ class Messenger(
         if (known != null && !known.contentEquals(identity)) {
             db.setVerified(from, false)
             // Placed just before the message that revealed the change.
-            db.insertMessage(systemMessage(from, "Safety number with @$from changed. Verify it in their profile.", sentAt - 1))
+            db.insertMessage(systemMessage(from, "Safety number with @$from changed. You can verify it in Settings › Privacy and Security.", sentAt - 1))
         }
         db.ensureContact(from, identity)
         val replaced = SessionPair(incoming.session, pair?.current)
@@ -516,6 +530,12 @@ class Messenger(
             db.setFailed(message.id)
             return
         }
+        // The first message to someone (and the first after we edit our profile) carries our profile.
+        if (socket != null) {
+            db.profile(username)?.let { own ->
+                if (message.chat in db.contactsNeedingProfile(own.updatedAt)) shareProfileLocked(message.chat, pair, own)
+            }
+        }
         val attachment = message.attachment?.let(Payload.AttachmentRef::from)
         val payload = Payload.Text(message.id, message.body, message.replyTo, message.replyPreview, attachment)
         val envelope = pair.current.encrypt(payload.encode())
@@ -551,6 +571,27 @@ class Messenger(
 
     private fun progressDone(messageId: String) {
         _transfers.update { it - messageId }
+    }
+
+    /** Sends our latest profile to every contact we've written to that doesn't have it yet. */
+    private suspend fun shareProfile() {
+        if (socket == null) return
+        val own = db.profile(username) ?: return
+        lock.withLock {
+            db.contactsNeedingProfile(own.updatedAt).forEach { chat ->
+                runCatching { loadSessions(chat) }.getOrNull()?.let { shareProfileLocked(chat, it, own) }
+            }
+        }
+    }
+
+    /** Must hold [lock]. Stored by the server like a message; marked as shared once it confirms. */
+    private fun shareProfileLocked(chat: String, pair: SessionPair, own: Profile) {
+        if (profileSends.values.any { it.first == chat && it.second == own.updatedAt }) return // already on its way
+        val envelope = runCatching { pair.current.encrypt(Payload.ProfileUpdate(own).encode()) }.getOrNull() ?: return
+        persist(chat, pair)
+        val seq = nextSeq.incrementAndGet()
+        profileSends[seq] = chat to own.updatedAt
+        transmit(seq, chat, envelope, ephemeral = false)
     }
 
     /** Receipts and typing indicators: encrypted like messages, but not shown or stored. */

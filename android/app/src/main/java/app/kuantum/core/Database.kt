@@ -72,7 +72,9 @@ fun previewText(body: String, mime: String?, name: String?): String = when {
 
 val Message.preview: String get() = previewText(body, attachment?.mime, attachment?.name)
 
-data class Contact(val username: String, val identityKey: ByteArray?, val verified: Boolean)
+data class Contact(val username: String, val identityKey: ByteArray?, val verified: Boolean, val profile: Profile? = null) {
+    val displayName: String get() = displayName(username, profile)
+}
 
 data class ChatSummary(
     val username: String,
@@ -83,7 +85,11 @@ data class ChatSummary(
     val lastKind: Int,
     val lastAt: Long,
     val unread: Int,
-)
+    val name: String? = null,
+    val photo: ByteArray? = null,
+) {
+    val displayName: String get() = name?.takeIf { it.isNotBlank() } ?: username
+}
 
 class PendingSend(val clientSeq: Long, val chat: String, val envelope: ByteArray)
 
@@ -127,6 +133,7 @@ class Database private constructor(context: Context, rawKey: ByteArray) :
                 envelope BLOB)""",
         )
         addAttachmentColumns(db)
+        addProfiles(db)
         db.execSQL("CREATE INDEX messages_by_chat ON messages (chat, sent_at)")
         db.execSQL("CREATE INDEX messages_by_seq ON messages (client_seq)")
         db.execSQL("CREATE TABLE processed (server_id INTEGER PRIMARY KEY, at INTEGER NOT NULL)")
@@ -134,6 +141,21 @@ class Database private constructor(context: Context, rawKey: ByteArray) :
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) addAttachmentColumns(db)
+        if (oldVersion < 3) addProfiles(db)
+    }
+
+    /** Profiles (our own under our username) and the version of ours each contact has. */
+    private fun addProfiles(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE profiles (
+                username TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                about TEXT NOT NULL,
+                birthday TEXT,
+                photo BLOB,
+                updated_at INTEGER NOT NULL)""",
+        )
+        db.execSQL("ALTER TABLE contacts ADD COLUMN profile_shared_at INTEGER NOT NULL DEFAULT 0")
     }
 
     private fun addAttachmentColumns(db: SQLiteDatabase) {
@@ -157,8 +179,9 @@ class Database private constructor(context: Context, rawKey: ByteArray) :
             """SELECT c.username, c.verified, m.body, m.outgoing, m.status, m.kind,
                       COALESCE(m.sent_at, c.created_at) AS at,
                       (SELECT COUNT(*) FROM messages u WHERE u.chat = c.username AND u.outgoing = 0 AND u.read = 0),
-                      m.att_mime, m.att_name
+                      m.att_mime, m.att_name, p.name, p.photo
                FROM contacts c
+               LEFT JOIN profiles p ON p.username = c.username
                LEFT JOIN messages m ON m.rowid =
                    (SELECT rowid FROM messages WHERE chat = c.username ORDER BY sent_at DESC, rowid DESC LIMIT 1)
                ORDER BY at DESC""",
@@ -174,6 +197,8 @@ class Database private constructor(context: Context, rawKey: ByteArray) :
                     lastKind = c.getInt(5),
                     lastAt = c.getLong(6),
                     unread = c.getInt(7),
+                    name = c.getStringOrNull(10),
+                    photo = c.getBlobOrNull(11),
                 )
             }
         }
@@ -187,15 +212,37 @@ class Database private constructor(context: Context, rawKey: ByteArray) :
     }
 
     fun contacts(): Flow<List<Contact>> = observe {
-        readableDatabase.rawQuery("SELECT username, identity_key, verified FROM contacts ORDER BY username", emptyArray<String>())
-            .use { c -> c.map { Contact(c.getString(0), c.getBlobOrNull(1), c.getInt(2) == 1) } }
+        readableDatabase.rawQuery(
+            "SELECT $CONTACT_COLUMNS FROM contacts c LEFT JOIN profiles p ON p.username = c.username " +
+                "ORDER BY COALESCE(NULLIF(p.name, ''), c.username) COLLATE NOCASE",
+            emptyArray<String>(),
+        ).use { c -> c.map { c.toContact() } }
     }
 
     fun contactFlow(username: String): Flow<Contact?> = observe { contact(username) }
 
     fun contact(username: String): Contact? =
-        readableDatabase.rawQuery("SELECT username, identity_key, verified FROM contacts WHERE username = ?", arrayOf(username))
-            .use { c -> if (c.moveToFirst()) Contact(c.getString(0), c.getBlobOrNull(1), c.getInt(2) == 1) else null }
+        readableDatabase.rawQuery(
+            "SELECT $CONTACT_COLUMNS FROM contacts c LEFT JOIN profiles p ON p.username = c.username WHERE c.username = ?",
+            arrayOf(username),
+        ).use { c -> if (c.moveToFirst()) c.toContact() else null }
+
+    fun profile(username: String): Profile? =
+        readableDatabase.rawQuery("SELECT name, about, birthday, photo, updated_at FROM profiles WHERE username = ?", arrayOf(username))
+            .use { c ->
+                if (c.moveToFirst()) Profile(c.getString(0), c.getString(1), c.getStringOrNull(2), c.getBlobOrNull(3), c.getLong(4)) else null
+            }
+
+    fun profileFlow(username: String): Flow<Profile?> = observe { profile(username) }
+
+    /** Contacts we have written to that don't have version [version] of our profile yet. */
+    fun contactsNeedingProfile(version: Long): List<String> =
+        readableDatabase.rawQuery(
+            """SELECT username FROM contacts c
+               WHERE session IS NOT NULL AND profile_shared_at < ?
+                 AND (profile_shared_at > 0 OR EXISTS (SELECT 1 FROM messages WHERE chat = c.username AND outgoing = 1))""",
+            arrayOf(version.toString()),
+        ).use { c -> c.map { c.getString(0) } }
 
     /** (current, previous) sealed session blobs. */
     fun sessions(username: String): Pair<ByteArray?, ByteArray?> =
@@ -262,6 +309,24 @@ class Database private constructor(context: Context, rawKey: ByteArray) :
             },
             "username = ?",
             arrayOf(username),
+        )
+    }
+
+    /** Stores a profile unless we already have the same or a newer version. */
+    fun saveProfile(username: String, p: Profile) = write {
+        execSQL(
+            """INSERT INTO profiles (username, name, about, birthday, photo, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(username) DO UPDATE SET name = excluded.name, about = excluded.about, birthday = excluded.birthday,
+                   photo = excluded.photo, updated_at = excluded.updated_at
+               WHERE excluded.updated_at > profiles.updated_at""",
+            arrayOf<Any?>(username, p.name, p.about, p.birthday, p.photo, p.updatedAt),
+        )
+    }
+
+    fun setProfileShared(username: String, version: Long) = write {
+        execSQL(
+            "UPDATE contacts SET profile_shared_at = ? WHERE username = ? AND profile_shared_at < ?",
+            arrayOf<Any>(version, username, version),
         )
     }
 
@@ -383,7 +448,7 @@ class Database private constructor(context: Context, rawKey: ByteArray) :
 
     companion object {
         const val NAME = "kuantum.db"
-        private const val VERSION = 2
+        private const val VERSION = 3
         private val SQLITE_HEADER = "SQLite format 3\u0000".toByteArray()
 
         /** Opens the encrypted database, first encrypting a database left by an older version. */
@@ -449,6 +514,16 @@ private fun Cursor.getBlobOrNull(i: Int): ByteArray? = if (isNull(i)) null else 
 private const val MESSAGE_COLUMNS =
     "id, chat, outgoing, body, sent_at, status, reply_to, reply_preview, kind, " +
         "att_id, att_key, att_digest, att_size, att_mime, att_name, att_width, att_height, att_thumb, att_state"
+
+private const val CONTACT_COLUMNS =
+    "c.username, c.identity_key, c.verified, p.name, p.about, p.birthday, p.photo, p.updated_at"
+
+private fun Cursor.toContact() = Contact(
+    username = getString(0),
+    identityKey = getBlobOrNull(1),
+    verified = getInt(2) == 1,
+    profile = if (isNull(7)) null else Profile(getString(3), getString(4), getStringOrNull(5), getBlobOrNull(6), getLong(7)),
+)
 
 private fun Cursor.getIntOrNull(i: Int): Int? = if (isNull(i)) null else getInt(i)
 

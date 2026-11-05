@@ -25,7 +25,7 @@ class Notifier(private val context: Context) {
     }
 
     /** One conversation-style notification per chat, listing its unread messages. */
-    fun show(from: String, messages: List<String>) {
+    fun show(from: String, name: String, messages: List<String>) {
         if (messages.isEmpty()) return
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -38,12 +38,12 @@ class Notifier(private val context: Context) {
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val sender = Person.Builder().setName("@$from").setKey(from).build()
+        val sender = Person.Builder().setName(name).setKey(from).build()
         val style = NotificationCompat.MessagingStyle(Person.Builder().setName("You").build())
         messages.forEach { style.addMessage(it, System.currentTimeMillis(), sender) }
         val notification = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("@$from")
+            .setContentTitle(name)
             .setContentText(messages.last())
             .setNumber(messages.size)
             .setStyle(style)
