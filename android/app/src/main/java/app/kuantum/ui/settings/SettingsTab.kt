@@ -58,6 +58,11 @@ import app.kuantum.ui.components.Avatar
 import app.kuantum.ui.components.Group
 import app.kuantum.ui.components.GroupItem
 import app.kuantum.ui.components.MadeWithLove
+import app.kuantum.ui.components.PhotoShape
+import app.kuantum.ui.components.PhotoViewer
+import app.kuantum.ui.components.rememberPhoto
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
 import app.kuantum.ui.components.SectionHeader
 import app.kuantum.ui.home.TabHeader
 import kotlinx.coroutines.launch
@@ -148,9 +153,16 @@ private fun ProfileCard(messenger: Messenger, onEdit: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val profile by remember { messenger.db.profileFlow(messenger.username) }.collectAsStateWithLifecycle(null)
     val name = displayName(messenger.username, profile)
+    var viewingPhoto by remember { mutableStateOf(false) }
     Surface(onClick = onEdit, shape = MaterialTheme.shapes.extraLarge, color = colors.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Avatar(messenger.username, 72.dp, name = name, photo = profile?.photo)
+            Avatar(
+                messenger.username,
+                72.dp,
+                name = name,
+                photo = profile?.photo,
+                modifier = if (profile?.photo != null) Modifier.clip(PhotoShape).clickable { viewingPhoto = true } else Modifier,
+            )
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(name, style = MaterialTheme.typography.titleLarge, color = colors.onSecondaryContainer, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -174,6 +186,7 @@ private fun ProfileCard(messenger: Messenger, onEdit: () -> Unit) {
             }
         }
     }
+    if (viewingPhoto) PhotoViewer(rememberPhoto(profile?.photo), onDismiss = { viewingPhoto = false }, title = name)
 }
 
 /** Connected toggle buttons (Material 3 Expressive button group). */

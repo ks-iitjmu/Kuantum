@@ -16,7 +16,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.kuantum.core.Messenger
 import app.kuantum.ui.components.Group
 import app.kuantum.ui.components.GroupItem
+import app.kuantum.ui.components.PhotoViewer
 import app.kuantum.ui.components.ProfileScaffold
+import app.kuantum.ui.components.rememberPhoto
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import app.kuantum.ui.formatBirthday
 
 @Composable
@@ -24,6 +28,7 @@ fun ContactProfileScreen(messenger: Messenger, username: String, onBack: () -> U
     val contact by remember(username) { messenger.db.contactFlow(username) }.collectAsStateWithLifecycle(null)
     val profile = contact?.profile
     val name = contact?.displayName ?: username
+    var viewingPhoto by remember { mutableStateOf(false) }
 
     ProfileScaffold(
         username = username,
@@ -34,6 +39,7 @@ fun ContactProfileScreen(messenger: Messenger, username: String, onBack: () -> U
         fabDescription = "Message",
         onFab = onMessage,
         onBack = onBack,
+        onPhotoClick = { viewingPhoto = true },
     ) {
         val rows = buildList {
             profile?.about?.takeIf { it.isNotBlank() }?.let { add(Triple(Icons.Rounded.Info, it, "About")) }
@@ -45,4 +51,6 @@ fun ContactProfileScreen(messenger: Messenger, username: String, onBack: () -> U
         }
         Spacer(Modifier.height(16.dp))
     }
+
+    if (viewingPhoto) PhotoViewer(rememberPhoto(profile?.photo), onDismiss = { viewingPhoto = false }, title = name)
 }

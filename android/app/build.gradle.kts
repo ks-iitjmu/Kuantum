@@ -153,5 +153,10 @@ dependencies {
     implementation(libs.sqlcipher)
     implementation(libs.androidx.sqlite)
     implementation(libs.okhttp)
+    // Safety-number QR codes: ZXing draws and decodes them, CameraX scans.
+    implementation(libs.zxing.core)
+    implementation(libs.camerax.camera2)
+    implementation(libs.camerax.lifecycle)
+    implementation(libs.camerax.view)
     implementation(libs.jna) { artifact { type = "aar" } }
 }

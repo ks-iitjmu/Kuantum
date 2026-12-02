@@ -1,6 +1,7 @@
 package app.kuantum.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,6 +52,7 @@ fun ProfileScaffold(
     fabDescription: String,
     onFab: () -> Unit,
     onBack: (() -> Unit)? = null,
+    onPhotoClick: (() -> Unit)? = null,
     actions: @Composable () -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -80,7 +82,16 @@ fun ProfileScaffold(
                     actions()
                 }
                 Box(Modifier.fillMaxWidth().padding(top = 4.dp), contentAlignment = Alignment.Center) {
-                    Avatar(username, 128.dp, name = name, photo = photo, polygon = MaterialShapes.Cookie12Sided)
+                    Avatar(
+                        username,
+                        128.dp,
+                        name = name,
+                        photo = photo,
+                        polygon = MaterialShapes.Cookie12Sided,
+                        modifier = if (photo != null && onPhotoClick != null) {
+                            Modifier.clip(PhotoShape).clickable(onClick = onPhotoClick)
+                        } else Modifier,
+                    )
                 }
                 Column(Modifier.padding(start = 24.dp, end = 96.dp, top = 20.dp, bottom = 52.dp)) {
                     Text(

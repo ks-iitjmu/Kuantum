@@ -1,4 +1,6 @@
 [versions]
+camerax = "1.7.0"
+zxing = "3.5.4"
 agp = "9.2.1"
 kotlin = "2.4.21"
 composeBom = "2026.09.00"
@@ -17,6 +19,10 @@ androidxSqlite = "2.7.1"
 googleServices = "4.5.0"
 
 [libraries]
+camerax-camera2 = { group = "androidx.camera", name = "camera-camera2", version.ref = "camerax" }
+camerax-lifecycle = { group = "androidx.camera", name = "camera-lifecycle", version.ref = "camerax" }
+camerax-view = { group = "androidx.camera", name = "camera-view", version.ref = "camerax" }
+zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxing" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
 androidx-navigation-compose = { group = "androidx.navigation", name = "navigation-compose", version.ref = "navigationCompose" }

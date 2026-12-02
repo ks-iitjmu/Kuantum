@@ -116,6 +116,12 @@ fun rememberPhoto(bytes: ByteArray?): ImageBitmap? {
     }
 }
 
+/**
+ * Profile photos use a rounded square (the app icon's shape): the playful shapes below would cut
+ * into faces, so they're kept for letter avatars only.
+ */
+val PhotoShape = RoundedCornerShape(percent = 30)
+
 /** [username] picks the shape and colour, so they stay the same when the display name changes. */
 @Composable
 fun Avatar(
@@ -129,8 +135,8 @@ fun Avatar(
     val hash = username.hashCode().let { if (it == Int.MIN_VALUE) 0 else kotlin.math.abs(it) }
     val palette = if (MaterialTheme.colorScheme.isDark) DarkAvatarColors else LightAvatarColors
     val (container, content) = palette[hash % palette.size]
-    val shape = (polygon ?: AvatarShapes[(hash / 7) % AvatarShapes.size]).toShape()
     val image = rememberPhoto(photo)
+    val shape = if (image != null) PhotoShape else (polygon ?: AvatarShapes[(hash / 7) % AvatarShapes.size]).toShape()
     Box(
         modifier.size(size).clip(shape).background(container),
         contentAlignment = Alignment.Center,

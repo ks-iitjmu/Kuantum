@@ -60,6 +60,7 @@ import app.kuantum.core.Media
 import app.kuantum.core.Messenger
 import app.kuantum.core.Profile
 import app.kuantum.ui.components.Avatar
+import app.kuantum.ui.components.PhotoShape
 import app.kuantum.ui.components.TopBar
 import app.kuantum.ui.formatBirthday
 import java.time.Instant
@@ -124,7 +125,7 @@ fun EditProfileScreen(messenger: Messenger, onBack: () -> Unit) {
                     name = name.ifBlank { messenger.username },
                     photo = photo,
                     polygon = MaterialShapes.Cookie12Sided,
-                    modifier = Modifier.align(Alignment.Center).clip(MaterialShapes.Cookie12Sided.toShape()).clickable {
+                    modifier = Modifier.align(Alignment.Center).clip(if (photo != null) PhotoShape else MaterialShapes.Cookie12Sided.toShape()).clickable {
                         pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
                 )
