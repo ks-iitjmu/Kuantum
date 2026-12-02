@@ -3,6 +3,7 @@
 //! * [`pqxdh`]: session setup with X25519 + ML-KEM-1024 (Signal's PQXDH)
 //! * Double Ratchet with an ML-KEM-768 step on every DH step: per-message keys with forward
 //!   secrecy and post-compromise security, against quantum attackers too
+//! * [`seal`] / [`unseal`]: sealed sender, which hides the sender from the server
 //! * [`Account`]: identity + prekeys (device only); [`Session`]: one conversation
 //!
 //! ```
@@ -37,6 +38,7 @@ mod error;
 mod fingerprint;
 pub mod pqxdh;
 mod ratchet;
+mod sealed;
 mod session;
 
 pub use account::{Account, DEFAULT_ONE_TIME_KEYS, PreKeyUpload};
@@ -48,4 +50,5 @@ pub use error::{Error, Result};
 pub use fingerprint::safety_number;
 pub use pqxdh::{KemPreKeyPublic, OneTimePreKeyPublic, PreKeyBundle, SignedPreKeyPublic};
 pub use ratchet::MessageHeader;
+pub use sealed::{MAX_SEALED_LEN, MAX_SENDER_LEN, seal, unseal};
 pub use session::{Envelope, Session};
