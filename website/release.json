@@ -1,0 +1,19 @@
+{
+  "version": "0.1.0-alpha.3",
+  "versionCode": 100103,
+  "date": "2026-12-02",
+  "file": "/downloads/Kuantum-0.1.0-alpha.3.apk",
+  "size": 11967885,
+  "sha256": "4946f0ce604d25884d1049a2e0616e0ab0a9c07aca2ee389236023a0e6032d54",
+  "minAndroid": "8.0",
+  "notes": [
+    "Reactions: long-press any message to react with 👍 ❤️ 😂 😮 😢 🙏.",
+    "Voice messages: hold the microphone to record, release to send, slide left to cancel.",
+    "Search every chat at once, or inside one chat, and jump straight to the message.",
+    "See when contacts are online or were last seen, and hide yours with one switch.",
+    "Verify a contact by scanning their QR code.",
+    "Send files up to 100 MB, and tap a profile photo to see it full screen.",
+    "Even stronger privacy: the whole conversation is now post-quantum, and the server no longer learns who sent a message.",
+    "Faster with long chats, plus swipe-to-reply, tappable links and many small touches."
+  ]
+}

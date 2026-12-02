@@ -1,0 +1,10 @@
+# Only the static site is deployed. The APK in downloads/ IS deployed on purpose,
+# even though the repository's .gitignore excludes *.apk.
+scripts/
+README.md
+.vercelignore
+*.sh
+.DS_Store
+
+# Never exclude the release APK (the repo .gitignore ignores *.apk; that does not apply here).
+!downloads/*.apk
