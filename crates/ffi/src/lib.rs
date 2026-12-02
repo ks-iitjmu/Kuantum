@@ -6,6 +6,10 @@
 //! Persistence contract: after any call that changes state (`encrypt`, `decrypt`, `respond`,
 //! `top_up_upload`, key rotation), save `to_bytes()` of every object involved. Encrypt the bytes
 //! with an Android Keystore key before writing them to disk.
+//!
+//! Sessions and envelopes from before the post-quantum ratchet (format version 1) fail with
+//! `KuantumError::Malformed` (Kotlin: `KuantumException.Malformed`): delete such a session and
+//! set up a new one with a fresh bundle.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -203,6 +207,110 @@ pub fn decrypt_attachment(blob: Vec<u8>, key: Vec<u8>, digest: Vec<u8>, size: u6
     Ok(kp::decrypt_attachment(&blob, &key, &digest, size)?)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Sealed sender
+
+/// What `unseal_sender` returns. `sender` is only a claim until `envelope` decrypts with that
+/// sender's session, or (for a prekey envelope) its identity key matches the stored contact key.
+#[derive(uniffi::Record)]
+pub struct SealedContent {
+    pub sender: String,
+    pub envelope: Vec<u8>,
+}
+
+/// Wraps an encrypted envelope so the server can't see who sent it (`POST /v1/sealed/{username}`).
+#[uniffi::export]
+pub fn seal_sender(sender: String, recipient_identity_key: Vec<u8>, envelope: Vec<u8>) -> Result<Vec<u8>> {
+    let key = <[u8; 32]>::try_from(recipient_identity_key).map_err(|_| KuantumError::InvalidKey)?;
+    Ok(kp::seal(&sender, &key, &envelope)?)
+}
+
+/// Opens a sealed message (a MESSAGE frame with an empty sender).
+#[uniffi::export]
+pub fn unseal_sender(account: Arc<KuantumAccount>, sealed: Vec<u8>) -> Result<SealedContent> {
+    let (sender, envelope) = kp::unseal(&lock(&account.0), &sealed)?;
+    Ok(SealedContent { sender, envelope })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streaming attachments (format 2)
+
+/// Plaintext bytes per chunk of a streamed attachment. Any `update` size works; multiples of this
+/// avoid extra buffering.
+#[uniffi::export]
+pub fn attachment_chunk_size() -> u32 {
+    kp::ATTACHMENT_CHUNK_SIZE as u32
+}
+
+/// Result of `AttachmentEncryptor::finish`. Upload everything `update` returned, then `tail`.
+/// Send `key`, `digest` and `size` (the plaintext length) inside the end-to-end encrypted message.
+#[derive(uniffi::Record)]
+pub struct StreamedAttachment {
+    pub tail: Vec<u8>,
+    pub key: Vec<u8>,
+    pub digest: Vec<u8>,
+    pub size: u64,
+}
+
+/// Encrypts a large file piece by piece with a fresh random key (attachment format 2).
+#[derive(uniffi::Object)]
+pub struct AttachmentEncryptor(Mutex<Option<kp::AttachmentEncryptor>>);
+
+#[uniffi::export]
+impl AttachmentEncryptor {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Some(kp::AttachmentEncryptor::new()))))
+    }
+
+    /// Returns ciphertext ready to append to the upload (possibly empty). No-op after `finish`.
+    pub fn update(&self, plaintext: Vec<u8>) -> Vec<u8> {
+        lock(&self.0).as_mut().map(|enc| enc.update(&plaintext)).unwrap_or_default()
+    }
+
+    /// Pads and encrypts the final chunk. Can be called once.
+    pub fn finish(&self) -> Result<StreamedAttachment> {
+        let enc = lock(&self.0).take().ok_or_else(|| KuantumError::Malformed("attachment already finished".into()))?;
+        let done = enc.finish();
+        Ok(StreamedAttachment {
+            tail: done.tail,
+            key: done.key.to_vec(),
+            digest: done.digest.to_vec(),
+            size: done.size,
+        })
+    }
+}
+
+/// Decrypts a format 2 attachment piece by piece. Plaintext returned by `update` is authenticated,
+/// but only `finish` proves the file is complete: discard everything if it fails.
+#[derive(uniffi::Object)]
+pub struct AttachmentDecryptor(Mutex<Option<kp::AttachmentDecryptor>>);
+
+#[uniffi::export]
+impl AttachmentDecryptor {
+    #[uniffi::constructor]
+    pub fn new(key: Vec<u8>, digest: Vec<u8>, size: u64) -> Result<Arc<Self>> {
+        let key: [u8; 32] = key.try_into().map_err(|_| KuantumError::InvalidKey)?;
+        let digest: [u8; 32] = digest.try_into().map_err(|_| KuantumError::Malformed("digest".into()))?;
+        Ok(Arc::new(Self(Mutex::new(Some(kp::AttachmentDecryptor::new(&key, &digest, size)?)))))
+    }
+
+    /// Feeds downloaded bytes; returns the plaintext available so far (never beyond `size`).
+    pub fn update(&self, ciphertext: Vec<u8>) -> Result<Vec<u8>> {
+        let mut dec = lock(&self.0);
+        let dec = dec.as_mut().ok_or(KuantumError::DecryptionFailed)?;
+        Ok(dec.update(&ciphertext)?)
+    }
+
+    /// Verifies the final chunk, the total length and the digest. Can be called once.
+    pub fn finish(&self) -> Result<()> {
+        let dec = lock(&self.0).take().ok_or(KuantumError::DecryptionFailed)?;
+        Ok(dec.finish()?)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
 /// 60-digit safety number, formatted as 12 groups of 5 digits. Same result on both phones.
 #[uniffi::export]
 pub fn safety_number(
@@ -264,5 +372,63 @@ mod tests {
         let enc = encrypt_attachment(photo.clone());
         assert_eq!(decrypt_attachment(enc.blob.clone(), enc.key.clone(), enc.digest.clone(), 5000).unwrap(), photo);
         assert!(decrypt_attachment(enc.blob, vec![0; 32], enc.digest, 5000).is_err());
+
+        // Sealed sender around a normal envelope.
+        let envelope = to_bob.encrypt(b"sealed".to_vec()).unwrap();
+        let sealed = seal_sender("alice".into(), bob.identity_key(), envelope.clone()).unwrap();
+        let content = unseal_sender(bob.clone(), sealed.clone()).unwrap();
+        assert_eq!((content.sender.as_str(), &content.envelope), ("alice", &envelope));
+        assert_eq!(to_alice.decrypt(content.envelope).unwrap(), b"sealed");
+        assert!(matches!(unseal_sender(alice.clone(), sealed), Err(KuantumError::DecryptionFailed)));
+        assert!(matches!(seal_sender("a".into(), vec![1; 31], vec![]), Err(KuantumError::InvalidKey)));
+    }
+
+    #[test]
+    fn old_version_state_is_malformed() {
+        let mut state = KuantumSession::initiate(KuantumAccount::create(0), {
+            let up = kp::PreKeyUpload::decode(&KuantumAccount::create(0).pre_key_upload()).unwrap();
+            kp::PreKeyBundle {
+                identity_key: up.identity_key,
+                signed_pre_key: up.signed_pre_key,
+                kem_pre_key: up.last_resort_kem_pre_key,
+                one_time_pre_key: None,
+            }
+            .encode()
+        })
+        .unwrap()
+        .to_bytes();
+        state[0] = 1;
+        assert!(matches!(KuantumSession::from_bytes(state), Err(KuantumError::Malformed(_))));
+        assert!(matches!(is_prekey_envelope(vec![1, 2, 0, 0]), Err(KuantumError::Malformed(_))));
+    }
+
+    #[test]
+    fn streaming_attachments() {
+        let file: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+        let enc = AttachmentEncryptor::new();
+        let mut blob = Vec::new();
+        for piece in file.chunks(50_000) {
+            blob.extend(enc.update(piece.to_vec()));
+        }
+        let done = enc.finish().unwrap();
+        blob.extend(&done.tail);
+        assert_eq!(done.size, file.len() as u64);
+        assert!(enc.update(vec![1, 2, 3]).is_empty()); // after finish: no-op
+        assert!(enc.finish().is_err());
+
+        let dec = AttachmentDecryptor::new(done.key.clone(), done.digest.clone(), done.size).unwrap();
+        let mut out = Vec::new();
+        for piece in blob.chunks(attachment_chunk_size() as usize + 999) {
+            out.extend(dec.update(piece.to_vec()).unwrap());
+        }
+        dec.finish().unwrap();
+        assert_eq!(out, file);
+        assert!(dec.finish().is_err());
+        assert!(dec.update(vec![0]).is_err());
+
+        let dec = AttachmentDecryptor::new(done.key.clone(), vec![0; 32], done.size).unwrap();
+        dec.update(blob).unwrap();
+        assert!(matches!(dec.finish(), Err(KuantumError::DecryptionFailed)));
+        assert!(AttachmentDecryptor::new(vec![0; 31], done.digest, done.size).is_err());
     }
 }
