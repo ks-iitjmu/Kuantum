@@ -3,6 +3,23 @@
 All notable changes to Kuantum. Versions follow [Semantic Versioning](https://semver.org/);
 pre-releases are tagged `-alpha.N` / `-beta.N`.
 
+## Unreleased
+
+Breaking wire change: sessions and envelopes move to version 2. Apps discard version 1 sessions
+and set them up again.
+
+### Protocol
+- **Post-quantum ratchet:** every Double Ratchet DH step also runs ML-KEM-768, so post-compromise
+  security holds against quantum attackers too. Messages grow from 58 to 2,331 bytes of overhead.
+- **Sealed sender:** messages can hide their sender from the server.
+- **Streaming attachments (format 2):** 64 KiB AES-256-GCM chunks, so large files never need to fit
+  in memory. Format 1 still decrypts.
+
+### Server
+- Rate limits (429 with `Retry-After`; WebSocket error code 5), `KUANTUM_TRUST_PROXY` for Caddy.
+- Access keys, `POST /v1/sealed/{username}`, and presence (online / last seen, contacts only).
+- 128 KiB envelopes; attachments up to 110 MiB, streamed to and from disk.
+
 ## 0.1.0-alpha.2 - 2026-11-05
 
 App-only update: the server and wire protocol are unchanged, so alpha.1 servers keep working.

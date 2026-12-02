@@ -5,7 +5,7 @@ protocol and server in Rust, SQLite on both ends.
 
 ```
 crates/
-  protocol/   kuantum-protocol: PQXDH + Double Ratchet, built from basic primitives only
+  protocol/   kuantum-protocol: PQXDH + post-quantum Double Ratchet + sealed sender, from basic primitives only
   server/     Rust relay + prekey directory, embedded SQLite (WAL)
   ffi/        Kotlin bindings for the protocol (UniFFI)
 scripts/      build-android.sh: native libraries + Kotlin bindings
@@ -18,7 +18,9 @@ android/      Kotlin + Jetpack Compose app (Material 3 Expressive)
 | Layer | Design | Primitives |
 |---|---|---|
 | Session setup | Signal **PQXDH**: 3–4 × X25519 + **ML-KEM-1024**, HKDF-SHA512 | `x25519-dalek`, `ml-kem`, `hkdf` |
-| Messages | Signal **Double Ratchet**: HKDF-SHA256 root chain, HMAC-SHA256 chains, AES-256-GCM | `hmac`, `sha2`, `aes-gcm` |
+| Messages | Signal **Double Ratchet** with an **ML-KEM-768** step on every DH step: HKDF-SHA256 root chain, HMAC-SHA256 chains, AES-256-GCM | `ml-kem`, `hmac`, `sha2`, `aes-gcm` |
+| Metadata | **Sealed sender**: ephemeral X25519 to the recipient's identity key, AES-256-GCM | `x25519-dalek`, `aes-gcm` |
+| Attachments | Format 1: one AES-256-GCM blob. Format 2: streamed 64 KiB AES-256-GCM chunks (STREAM) | `aes-gcm`, `sha2` |
 | Identity | Ed25519 signs every prekey, converted to X25519 for DH | `ed25519-dalek` |
 | Verification | 60-digit safety numbers (SHA-512 × 5200) | `sha2` |
 | Hygiene | Secrets zeroized on drop, constant-time comparisons, OS CSPRNG | `zeroize`, `subtle`, `getrandom` |
@@ -27,7 +29,9 @@ android/      Kotlin + Jetpack Compose app (Material 3 Expressive)
 |---|---|
 | `crypto.rs` | The only file that touches crypto crates |
 | `pqxdh.rs` | Key agreement, prekey bundle format and signature checks |
-| `ratchet.rs` | Double Ratchet: skipped keys, transactional decrypt, persistence |
+| `ratchet.rs` | Double Ratchet + KEM ratchet: skipped keys, transactional decrypt, persistence |
+| `sealed.rs` | Sealed sender: `seal` / `unseal` |
+| `attachment.rs`, `attachment_stream.rs` | Attachment formats 1 (in memory) and 2 (streaming) |
 | `account.rs` | Identity + private prekeys; prekey upload format (verified on decode) |
 | `session.rs` | `Session::initiate / respond / encrypt / decrypt`; `Envelope` wire format |
 | `codec.rs` | Bounds-checked binary encoding |
@@ -37,14 +41,67 @@ Security properties:
 
 - **Harvest-now-decrypt-later safe.** The root key needs both X25519 and ML-KEM to recover,
   and every ratchet step mixes in the previous root key.
-- **Forward secrecy and post-compromise security** come from the Double Ratchet (classical X25519 ratchet).
+- **Forward secrecy and post-compromise security, also against quantum attackers.** Every DH ratchet
+  step also runs an ML-KEM-768 encapsulation, so a compromised session heals after one round trip
+  even if X25519 is broken.
 - **The server can't forge keys.** Uploads and bundles are signature-checked, and one-time keys
   are deleted only after the first message authenticates.
-- **Limitation:** authentication is classical Ed25519, the same as Signal's PQXDH. A possible
-  extension is Signal's SPQR triple ratchet, which adds ML-KEM to the ratchet itself.
+- **The server doesn't learn who sends a message** when the app uses sealed sender.
+- **Limitations:** authentication is classical Ed25519, the same as Signal's PQXDH, and the sealed
+  sender layer is classical X25519 (it protects metadata, as Signal's does; contents stay post-quantum).
 
-Performance (release build, desktop CPU): handshake ≈ 0.6 ms, message encrypt+decrypt ≈ 2 µs,
-ratchet step ≈ 75 µs per direction, overhead 58 bytes per message.
+Performance (release build, desktop CPU): handshake ≈ 0.9 ms, message encrypt+decrypt ≈ 2 µs,
+DH + KEM ratchet step ≈ 0.37 ms per direction, sealed sender seal+unseal ≈ 0.1 ms, streaming
+attachments ≈ 0.9 GB/s. Overhead per message: 2,331 bytes (58 before the KEM ratchet; the ML-KEM-768
+public key and ciphertext are 1,184 + 1,088 bytes), 2,888 bytes for a first (prekey) message,
+plus 55 bytes for sealed sender.
+
+### Post-quantum ratchet
+
+Each party advertises an ML-KEM-768 ratchet public key in every message header, next to its X25519
+ratchet key. When a party receives the peer's new ratchet key, it decapsulates the ciphertext
+addressed to its current KEM key, then generates a fresh KEM key pair, encapsulates to the peer's
+advertised KEM key, and mixes both secrets into the root chain:
+
+```text
+RK, CKr = HKDF(RK, DH(DHs, DHr_new) || Decaps(KEMs, ct_in))      receiving chain
+RK, CKs = HKDF(RK, DH(DHs_new, DHr_new) || ss_out)               (ct_out, ss_out) = Encaps(KEM_pk of peer)
+header  = DHs pn n KEM_pk [ct_out]                               authenticated as associated data
+```
+
+Every message of a chain repeats the same KEM key and ciphertext, so out-of-order delivery works.
+Only the initiator's first chain has no ciphertext (the responder has no ratchet KEM key yet); that
+chain is protected by the PQXDH secret. Decryption stays transactional, and the common case (next
+message in the current chain) does no KEM work. ML-KEM-768 keeps per-message overhead around 2.3 KB;
+PQXDH keeps ML-KEM-1024. Session state and envelopes are version 2: version 1 data fails to decode
+(`KuantumException.Malformed`), and the app discards such sessions and sets up new ones.
+
+### Sealed sender
+
+```text
+DH         = X25519(ephemeral, IK_B converted to X25519)
+key, nonce = HKDF-SHA256(salt = E_pub || IK_B, DH, "Kuantum_SealedSender_v1")
+sealed     = 0x01 | E_pub(32) | AES-256-GCM(sender_len(1) sender envelope, ad = 0x01 || E_pub || IK_B)
+```
+
+The server only sees the recipient (and the access key that lets the sender reach them). There is no
+server-signed sender certificate: the recipient authenticates the claimed sender itself, because a
+normal envelope only decrypts with the session shared with that sender, and for a prekey envelope the
+app compares the PQXDH identity key with the one stored for that username.
+
+### Attachment format 2 (streaming)
+
+```text
+blob    = 0x02 || AES-256-GCM(key, nonce_i, chunk_i, ad = "Kuantum_Attachment_v2") for each chunk
+chunk_i = 64 KiB of padded plaintext (the last one 1..=64 KiB); padding uses format 1's ~5% buckets
+nonce_i = 0x000000 || i (u64, big-endian) || 0x01 for the last chunk, else 0x00
+digest  = SHA-256(blob), computed incrementally
+```
+
+The per-file key, the digest and the real size travel in the encrypted message. The counter detects
+reordering, the last-chunk flag detects truncation and extension, and the real size fixes the
+expected blob length. Each chunk is authenticated before its plaintext is released; `finish()`
+confirms the blob was complete and matches the digest. Format 1 (`encryptAttachment`) is unchanged.
 
 ```sh
 cargo test -p kuantum-protocol
@@ -60,7 +117,11 @@ UniFFI exposes the protocol to Kotlin as package `app.kuantum.crypto`:
 | `KuantumAccount.create(100)` / `.fromBytes(b)` | Identity + prekeys; `preKeyUpload()`, `topUpUpload(n, m)`, `rotateSignedPreKey()`, `toBytes()` |
 | `KuantumSession.initiate(account, bundle)` / `.fromBytes(b)` | `encrypt(bytes)`, `decrypt(envelope)`, `remoteIdentityKey()`, `toBytes()` |
 | `respond(account, envelope)` | First message from a new contact → `IncomingSession(session, plaintext)` |
-| `isPrekeyEnvelope`, `prekeyEnvelopeIdentity`, `safetyNumber` | Helpers |
+| `sealSender(sender, recipientIdentityKey, envelope)` / `unsealSender(account, sealed)` | Sealed sender → `SealedContent(sender, envelope)` |
+| `AttachmentEncryptor()`: `update(bytes)`, `finish()` | Streaming attachment encryption → `StreamedAttachment(tail, key, digest, size)` |
+| `AttachmentDecryptor(key, digest, size)`: `update(bytes)`, `finish()` | Streaming decryption; discard the output if `finish()` throws |
+| `encryptAttachment`, `decryptAttachment` | Attachment format 1 (in memory) |
+| `isPrekeyEnvelope`, `prekeyEnvelopeIdentity`, `safetyNumber`, `attachmentChunkSize` | Helpers |
 
 All values cross as `ByteArray` in the protocol's wire formats, and every object is thread-safe.
 After any state-changing call, persist `toBytes()` encrypted with an Android Keystore key.
@@ -74,7 +135,8 @@ The arm64 library is about 660 KB. The generated Kotlin code needs `net.java.dev
 
 ## Server (`crates/server`)
 
-A prekey directory plus a store-and-forward relay. It never sees plaintext or private keys.
+A prekey directory plus a store-and-forward relay. It never sees plaintext or private keys, and for
+sealed-sender messages not even the sender.
 It is built on axum + tokio, with SQLite embedded in WAL mode (a single file, no separate database process).
 The release binary is about 4 MB.
 
@@ -92,11 +154,51 @@ Auth is HTTP Basic with a random password of 32 or more characters, generated by
 | POST | `/v1/keys` | `PreKeyUpload` bytes, adds one-time keys (same identity) → 204 |
 | GET | `/v1/keys/count` | JSON `{one_time, kem_one_time}`; top up when low |
 | GET | `/v1/users/{username}/keys` | `PreKeyBundle` bytes; one-time keys are deleted atomically |
-| POST | `/v1/attachments` | encrypted blob (≤ 30 MiB) → JSON `{id}` (1 GiB quota per user, 30-day expiry) |
-| GET | `/v1/attachments/{id}` | the encrypted blob |
+| POST | `/v1/attachments` | encrypted blob (≤ 110 MiB, streamed to disk) → JSON `{id}` (1 GiB quota per user, 30-day expiry); 413 too large |
+| GET | `/v1/attachments/{id}` | the encrypted blob (streamed, with `Content-Length`) |
 | PUT / DELETE | `/v1/push-token` | JSON `{token}`: the device's FCM token for wake-ups |
-| DELETE | `/v1/account` | 204 |
+| PUT | `/v1/access-key` | JSON `{"key": "<standard base64 of 16 random bytes>"}` → 204 (400 if not 16 bytes) |
+| PUT | `/v1/presence/active` | JSON `{"active": true\|false}` (app in foreground) → 204 |
+| PUT | `/v1/presence/settings` | JSON `{"visible": true\|false}` (default visible) → 204 |
+| DELETE | `/v1/account` | 204; also removes the access key and presence data |
 | GET | `/v1/ws` | WebSocket, binary frames (see `crates/server/src/frames.rs`) |
+
+Unauthenticated routes, gated by the **target** user's access key in header `X-Access-Key`
+(standard base64 of the 16 bytes):
+
+| Method | Path | Body / response |
+|---|---|---|
+| POST | `/v1/sealed/{username}[?ephemeral=true]` | raw sealed bytes (≤ 128 KiB + 1 KiB) → 200 JSON `{"serverId": i64, "sentAtMs": i64}` (`serverId` 0 when ephemeral); 401 unknown user / no access key / wrong key (identical); 413 too large; 429; 507 recipient queue full |
+| GET | `/v1/presence/{username}` | 200 JSON `{"online": bool, "lastSeenMs": i64 \| null}`; 404 unknown user / no access key / wrong key / presence hidden (identical); 429 |
+
+**Access keys** are 16 random bytes each user picks and shares with contacts inside end-to-end
+encrypted messages; the server stores only their SHA-256 and compares in constant time. They keep
+strangers from sending sealed messages (spam) or watching presence, like Signal's unidentified
+access keys. **Sealed messages** are queued, pushed and delivered exactly like normal ones, but the
+`MESSAGE` frame's sender is empty and its payload is the sealed message (open it with `unsealSender`).
+The server never parses it. Ephemeral sealed messages (typing indicators) are delivered live only.
+
+**Presence:** a user is online while they have a live WebSocket *and* last reported `active: true`.
+When `active` goes from true to false, or the last WebSocket of an active user closes, the server
+records `lastSeenMs` (persisted) and clears `active` (in memory).
+
+**Rate limits** (token buckets in memory, idle buckets swept every minute). HTTP answers 429 with
+`Retry-After` (seconds); a WebSocket `SEND` over the limit gets `ERROR` code 5 (`RateLimited`).
+
+| What | Key | Limit |
+|---|---|---|
+| `POST /v1/register` | client IP | 10 per hour (burst 10) |
+| `GET /v1/users/{username}/keys` | account | 30 per minute |
+| `POST /v1/attachments` | account | 30 per minute |
+| `POST /v1/sealed/{username}` | client IP | 30 per second (burst 120) |
+| `GET /v1/presence/{username}` | client IP | 120 per minute |
+| WebSocket `SEND` | account | 30 per second (burst 120) |
+
+The client IP is the TCP peer address. Behind a reverse proxy, set `KUANTUM_TRUST_PROXY=1` to use the
+**last** `X-Forwarded-For` entry instead (the address the proxy itself saw); leave it unset when the
+server is reachable directly, or clients could choose their own IP.
+
+WebSocket `ERROR` codes: 1 unknown recipient, 2 too large, 3 queue full, 4 malformed, 5 rate limited.
 
 WebSocket delivery:
 
@@ -105,9 +207,8 @@ WebSocket delivery:
 - **`QUEUE_EMPTY`** is sent once the backlog has been delivered.
 - **The ephemeral flag** (for typing indicators) delivers live and never stores.
 - **One connection per user.** A new connection replaces the old one.
-- **Limits:** 64 KiB per envelope, 10,000 queued messages per user, 30-day retention.
+- **Limits:** 128 KiB per envelope, 10,000 queued messages per user, 30-day retention.
 
-Not yet built: rate limiting.
 Deployment: see [deploy/README.md](deploy/README.md). It runs on an Azure VM behind Caddy (automatic HTTPS / `wss://`) as a sandboxed systemd service.
 
 ## Android app (`android/`)
@@ -202,6 +303,10 @@ Attachments are end-to-end encrypted with the same design as Signal's:
 
 Photos are re-encoded like WhatsApp does: the longest side becomes 1600 px, JPEG quality 82, EXIF rotation applied.
 Photos up to 15 MB and other files up to 2 MB download automatically; larger ones download on tap.
-Interrupted uploads and downloads resume on reconnect. The maximum attachment size is 25 MB.
+Interrupted uploads and downloads resume on reconnect.
+
+Large files use attachment format 2 (see the protocol section): the phone encrypts and decrypts them in
+64 KiB chunks, so neither side holds the whole file in memory. The server accepts blobs up to 110 MiB
+(100 MiB files plus chunk tags and padding) and streams them to and from disk.
 
 Server: `KUANTUM_ATTACHMENTS=/path/to/dir` (default `./attachments`).

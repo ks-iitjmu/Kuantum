@@ -27,6 +27,8 @@ install -d -o root -g root -m 755 /opt/kuantum
 
 # Keep an existing env file (it may have been edited on the server).
 [ -f /etc/kuantum/kuantum.env ] || install -o root -g kuantum -m 640 kuantum.env /etc/kuantum/kuantum.env
+# Older env files predate rate limiting: behind Caddy every client would otherwise share 127.0.0.1.
+grep -q '^KUANTUM_TRUST_PROXY=' /etc/kuantum/kuantum.env || echo 'KUANTUM_TRUST_PROXY=1' >> /etc/kuantum/kuantum.env
 install -o root -g root -m 644 kuantum.service /etc/systemd/system/kuantum.service
 sed "s/__DOMAIN__/$DOMAIN/" Caddyfile > /etc/caddy/Caddyfile
 if ! out=$(caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1); then

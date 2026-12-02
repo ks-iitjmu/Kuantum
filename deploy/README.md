@@ -142,10 +142,17 @@ Install it on any phone. It now works anywhere, not just on your PC's network.
 
 - **The server is never exposed directly.** It listens only on `127.0.0.1:8080`; Caddy is the only public entry
   (ports 80/443), and the VM firewall (`ufw`) and Azure's network security group both block everything else.
+- **Rate limits see the real client.** Every request reaches the server from Caddy on `127.0.0.1`, so
+  `kuantum.env` sets `KUANTUM_TRUST_PROXY=1`: the server then takes the client IP for its per-IP rate
+  limits from the last `X-Forwarded-For` entry, which Caddy writes. (`setup-server.sh` adds the line to an
+  existing env file that lacks it.) Never set it on a server that is reachable without the proxy, since
+  clients could then pick their own IP. Caddy accepts request bodies up to 120 MB, matching the server's
+  110 MiB attachment limit.
 - **The service is sandboxed.** It runs as an unprivileged `kuantum` user. systemd sandboxing (`ProtectSystem=strict`,
   no capabilities, `MemoryDenyWriteExecute`, …) limits it to writing `/var/lib/kuantum` only.
-- **A server compromise exposes no message content.** It reveals who talks to whom and when,
-  but message contents and attachments are end-to-end encrypted.
+- **A server compromise exposes no message content.** It reveals when users are active and, for
+  messages not sent with sealed sender, who talks to whom, but message contents and attachments are
+  end-to-end encrypted.
 - **Cost:** B1s and a 64 GiB P6 disk are covered by the free tier for 12 months.
   The public IP may use a few dollars a month of your student credit.
   Check **Cost Management** in the portal.
