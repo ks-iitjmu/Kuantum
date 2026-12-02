@@ -17,6 +17,7 @@ google-services.json
 *.jks
 *.keystore
 .env
+.vercel/
 
 # Third-party reference designs used while building the UI (not ours to redistribute)
 docs/sample_ui/
