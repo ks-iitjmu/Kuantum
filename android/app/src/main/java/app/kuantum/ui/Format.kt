@@ -44,3 +44,14 @@ private val birthdayFormat = DateTimeFormatter.ofPattern("d MMMM yyyy", Locale.g
 
 /** "12 March 2001" for profiles. */
 fun formatBirthday(date: LocalDate): String = date.format(birthdayFormat)
+
+/** "last seen today at 9:41 am", "last seen yesterday at …", "last seen 12 Mar". */
+fun formatLastSeen(ms: Long): String {
+    val date = ms.localDate()
+    return when (ChronoUnit.DAYS.between(date, LocalDate.now(zone))) {
+        0L -> "last seen today at ${formatTime(ms)}"
+        1L -> "last seen yesterday at ${formatTime(ms)}"
+        in 2..6 -> "last seen ${date.dayOfWeek.getDisplayName(TextStyle.FULL, Locale.getDefault())} at ${formatTime(ms)}"
+        else -> "last seen ${date.format(shortDate)}"
+    }
+}

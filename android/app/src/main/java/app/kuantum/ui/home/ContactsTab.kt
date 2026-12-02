@@ -34,7 +34,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -46,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.kuantum.core.Messenger
 import app.kuantum.ui.components.Avatar
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 @Composable
@@ -91,8 +91,8 @@ fun ContactsTab(messenger: Messenger, onOpen: (String) -> Unit, onNew: () -> Uni
 
 /** Bottom sheet: look someone up by username and start an encrypted session. */
 @Composable
-fun NewChatSheet(messenger: Messenger, onDismiss: () -> Unit, onStarted: (String) -> Unit) {
-    val scope = rememberCoroutineScope()
+fun NewChatSheet(messenger: Messenger, scope: CoroutineScope, onDismiss: () -> Unit, onStarted: (String) -> Unit) {
+    // [scope] is the caller's: if the sheet is dismissed mid-way, the chat still opens.
     var name by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }

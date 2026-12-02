@@ -119,15 +119,27 @@ private fun MainNavigation(container: AppContainer, messenger: Messenger, pendin
             HomeScreen(
                 container = container,
                 messenger = messenger,
-                openChat = { nav.navigate("chat/$it") },
+                openChat = { chat, focus -> nav.navigate(if (focus != null) "chat/$chat?focus=$focus" else "chat/$chat") },
                 openProfile = { nav.navigate("profile/$it") },
                 openPrivacy = { nav.navigate("privacy") },
                 openEditProfile = { nav.navigate("editProfile") },
             )
         }
-        composable("chat/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) { entry ->
+        composable(
+            "chat/{name}?focus={focus}",
+            arguments = listOf(
+                navArgument("name") { type = NavType.StringType },
+                navArgument("focus") { type = NavType.StringType; nullable = true; defaultValue = null },
+            ),
+        ) { entry ->
             val name = entry.arguments?.getString("name").orEmpty()
-            ChatScreen(messenger, name, onBack = { nav.popBackStack() }, onOpenProfile = { nav.navigate("profile/$name") })
+            ChatScreen(
+                messenger,
+                name,
+                focusMessage = entry.arguments?.getString("focus"),
+                onBack = { nav.popBackStack() },
+                onOpenProfile = { nav.navigate("profile/$name") },
+            )
         }
         composable("profile/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) { entry ->
             val name = entry.arguments?.getString("name").orEmpty()

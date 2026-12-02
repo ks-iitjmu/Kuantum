@@ -40,6 +40,13 @@ import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -57,23 +64,36 @@ import app.kuantum.core.ConnectionState
 import app.kuantum.core.Kind
 import app.kuantum.core.Messenger
 import app.kuantum.core.Status
+import app.kuantum.core.SearchHit
 import app.kuantum.ui.components.Avatar
+import app.kuantum.ui.components.GroupItem
+import app.kuantum.ui.components.SectionHeader
 import app.kuantum.ui.components.SpinningShape
 import app.kuantum.ui.formatListTime
 
 @Composable
-fun ChatsTab(messenger: Messenger, chats: List<ChatSummary>, onOpen: (String) -> Unit, onNew: () -> Unit) {
+fun ChatsTab(messenger: Messenger, chats: List<ChatSummary>, onOpen: (chat: String, focusMessage: String?) -> Unit, onNew: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     val typing by messenger.typing.collectAsStateWithLifecycle()
     val visible = if (query.isBlank()) chats else chats.filter {
         it.username.contains(query.trim(), ignoreCase = true) || it.displayName.contains(query.trim(), ignoreCase = true)
+    }
+    // Message search runs in the background, a moment after typing stops.
+    var hits by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
+    LaunchedEffect(query) {
+        hits = emptyList()
+        if (query.isBlank()) return@LaunchedEffect
+        delay(250)
+        hits = withContext(Dispatchers.IO) { messenger.db.search(query) }
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         TabHeader(title = "Chats", messenger = messenger, actionLabel = "New", onAction = onNew)
         SearchField(query, onChange = { query = it }, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
 
-        if (chats.isEmpty()) {
+        if (query.isNotBlank()) {
+            SearchResults(query.trim(), visible, hits, typing.keys, onOpen)
+        } else if (chats.isEmpty()) {
             EmptyState(
                 title = "No chats yet",
                 body = "Start a conversation by looking someone up by their username.",
@@ -91,7 +111,7 @@ fun ChatsTab(messenger: Messenger, chats: List<ChatSummary>, onOpen: (String) ->
                         isTyping = typing.containsKey(chat.username),
                         index = index,
                         count = visible.size,
-                        onClick = { onOpen(chat.username) },
+                        onClick = { onOpen(chat.username, null) },
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -144,6 +164,73 @@ private fun ChatRow(chat: ChatSummary, isTyping: Boolean, index: Int, count: Int
         },
     ) {
         Text(chat.displayName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** Chats whose name matches, then messages containing the query (tap one to jump to it). */
+@Composable
+private fun SearchResults(query: String, chats: List<ChatSummary>, hits: List<SearchHit>, typing: Set<String>, onOpen: (String, String?) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    LazyColumn(
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+    ) {
+        if (chats.isNotEmpty()) {
+            item(key = "h-chats") { SectionHeader("Chats") }
+            itemsIndexed(chats, key = { _, c -> "c-" + c.username }) { index, chat ->
+                ChatRow(chat, chat.username in typing, index, chats.size, onClick = { onOpen(chat.username, null) }, modifier = Modifier.animateItem())
+            }
+        }
+        if (hits.isNotEmpty()) {
+            item(key = "h-messages") { SectionHeader("Messages") }
+            itemsIndexed(hits, key = { _, h -> "m-" + h.id }) { index, hit ->
+                GroupItem(
+                    index = index,
+                    count = hits.size,
+                    title = hit.name,
+                    leading = { Avatar(hit.chat, 44.dp, name = hit.name, photo = hit.photo) },
+                    supporting = {
+                        Text(
+                            highlighted((if (hit.outgoing) "You: " else "") + snippet(hit.body, query), query, colors.primary),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    trailing = { Text(formatListTime(hit.sentAt), style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant) },
+                    onClick = { onOpen(hit.chat, hit.id) },
+                    modifier = Modifier.animateItem(),
+                )
+            }
+        }
+        if (chats.isEmpty() && hits.isEmpty()) {
+            item(key = "none") {
+                Text(
+                    "No chats or messages match \"$query\"",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(32.dp),
+                )
+            }
+        }
+    }
+}
+
+/** The part of [body] around the first match, so the match is visible in two lines. */
+private fun snippet(body: String, query: String): String {
+    val at = body.indexOf(query, ignoreCase = true)
+    val flat = body.replace('\n', ' ')
+    return if (at <= 40) flat else "…" + flat.substring(at - 30)
+}
+
+private fun highlighted(text: String, query: String, color: androidx.compose.ui.graphics.Color) = buildAnnotatedString {
+    append(text)
+    var from = text.indexOf(query, ignoreCase = true)
+    while (from >= 0) {
+        addStyle(SpanStyle(color = color, fontWeight = FontWeight.SemiBold), from, from + query.length)
+        from = text.indexOf(query, from + query.length, ignoreCase = true)
     }
 }
 

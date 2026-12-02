@@ -26,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -45,13 +46,14 @@ private enum class Tab(val label: String, val selected: ImageVector, val unselec
 fun HomeScreen(
     container: AppContainer,
     messenger: Messenger,
-    openChat: (String) -> Unit,
+    openChat: (chat: String, focusMessage: String?) -> Unit,
     openProfile: (String) -> Unit,
     openPrivacy: () -> Unit,
     openEditProfile: () -> Unit,
 ) {
     var tab by rememberSaveable { mutableStateOf(Tab.Chats) }
     var newChat by rememberSaveable { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val chats by messenger.db.chats().collectAsStateWithLifecycle(emptyList())
     val unread = chats.count { it.unread > 0 }
 
@@ -87,9 +89,9 @@ fun HomeScreen(
     }
 
     if (newChat) {
-        NewChatSheet(messenger, onDismiss = { newChat = false }, onStarted = { name ->
+        NewChatSheet(messenger, scope, onDismiss = { newChat = false }, onStarted = { name ->
             newChat = false
-            openChat(name)
+            openChat(name, null)
         })
     }
 }
