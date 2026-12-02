@@ -1,10 +1,10 @@
 {
-  "version": "0.1.0-alpha.3",
-  "versionCode": 100103,
+  "version": "0.1.0-beta.1",
+  "versionCode": 100201,
   "date": "2026-12-02",
-  "file": "/downloads/Kuantum-0.1.0-alpha.3.apk",
-  "size": 11967885,
-  "sha256": "4946f0ce604d25884d1049a2e0616e0ab0a9c07aca2ee389236023a0e6032d54",
+  "file": "/downloads/Kuantum-0.1.0-beta.1.apk",
+  "size": 11967881,
+  "sha256": "1b66071c907577b35c5a5e951b7c609509d0d20e14c09cd3480a5da9ca61be5c",
   "minAndroid": "8.0",
   "notes": [
     "Reactions: long-press any message to react with 👍 ❤️ 😂 😮 😢 🙏.",

@@ -849,7 +849,7 @@ class Messenger(
 /**
  * Attachment blob crypto. New attachments use format 2: chunked AES-256-GCM streamed through the
  * Rust encryptor, so even 100 MB files never sit in memory. Format 1 (one AES-GCM block) is still
- * read for attachments received before 0.1.0-alpha.3.
+ * read for attachments received before 0.1.0-beta.1.
  */
 internal object AttachmentCrypto {
     private const val BUFFER = 256 * 1024

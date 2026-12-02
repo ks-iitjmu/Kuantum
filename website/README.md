@@ -32,7 +32,7 @@ Then open http://localhost:8000. (The security headers in `vercel.json` only app
 2. Update the site:
 
    ```sh
-   website/scripts/prepare-release.sh dist/kuantum-0.1.0-alpha.3
+   website/scripts/prepare-release.sh dist/kuantum-0.1.0-beta.1
    ```
 
    This copies the APK into `website/downloads/` (deleting older APKs), checks it against

@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "kuantum-ffi"
-version = "0.1.0-alpha.2"
+version = "0.1.0-beta.1"
 dependencies = [
  "kuantum-protocol",
  "thiserror",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "kuantum-protocol"
-version = "0.1.0-alpha.2"
+version = "0.1.0-beta.1"
 dependencies = [
  "aes-gcm",
  "ed25519-dalek 3.0.0",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "kuantum-server"
-version = "0.1.0-alpha.2"
+version = "0.1.0-beta.1"
 dependencies = [
  "axum",
  "base64 0.23.1",

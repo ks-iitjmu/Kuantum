@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepare the website for a new release.
 #
-#   website/scripts/prepare-release.sh dist/kuantum-0.1.0-alpha.3
+#   website/scripts/prepare-release.sh dist/kuantum-0.1.0-beta.1
 #
 # Copies the APK from a release folder into website/downloads/ (removing older APKs),
 # computes its size and SHA-256, and rewrites website/release.json. Release notes are taken

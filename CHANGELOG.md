@@ -3,22 +3,57 @@
 All notable changes to Kuantum. Versions follow [Semantic Versioning](https://semver.org/);
 pre-releases are tagged `-alpha.N` / `-beta.N`.
 
-## Unreleased
+## 0.1.0-beta.1 - 2026-12-02
 
-Breaking wire change: sessions and envelopes move to version 2. Apps discard version 1 sessions
-and set them up again.
+First beta: the feature set is in place for everyday use; expect fixes and polish before 1.0.
 
-### Protocol
-- **Post-quantum ratchet:** every Double Ratchet DH step also runs ML-KEM-768, so post-compromise
-  security holds against quantum attackers too. Messages grow from 58 to 2,331 bytes of overhead.
-- **Sealed sender:** messages can hide their sender from the server.
-- **Streaming attachments (format 2):** 64 KiB AES-256-GCM chunks, so large files never need to fit
-  in memory. Format 1 still decrypts.
+**Update the server and both phones together:** sessions and envelopes move to version 2, so
+alpha.2 apps can't talk to a beta.1 server or to beta.1 apps. Existing chats stay on the phone,
+and encrypted sessions are set up again automatically the next time someone writes.
+
+### New in the app
+- **Reactions:** long-press any message for 👍 ❤️ 😂 😮 😢 🙏, shown under the bubble on both phones.
+- **Voice messages:** hold the microphone to record, release to send, slide left to cancel. A
+  waveform, play/pause and seeking; played straight from decrypted memory.
+- **Search:** across all chats from the Chats tab (tap a result to jump to it), and inside a chat
+  with "n of m" and up/down arrows.
+- **Online and last seen,** with a switch in Privacy and Security. Contacts only (they need your
+  access key); hiding yours also hides everyone else's, as in WhatsApp.
+- **Safety-number QR codes:** show yours, scan theirs with the camera, verified in one step.
+- **Profile photos full screen:** tap a photo on a profile or your settings card. Photos are now
+  640 px, shown in a rounded square so faces aren't cropped.
+- **Large files:** up to 100 MB, encrypted and decrypted in streamed chunks.
+- **Polish:** swipe a message right to reply, tap a quote to jump to the original, a jump-to-latest
+  button with a count of new messages, tappable links, emoji-only messages shown large, a friendly
+  empty chat, haptics, and photos with double-tap zoom.
+
+### Speed
+- **Chats load in pages** of 60 messages, with more loaded while scrolling up.
+- **Targeted refreshes:** a write only re-queries the screens that show what changed (a receipt in
+  one chat no longer reloads every chat).
+
+### Security and privacy
+- **Post-quantum ratchet:** every Double Ratchet step also runs ML-KEM-768, so the whole
+  conversation (not just the first handshake) is protected against quantum attackers.
+  Per-message overhead grows from 58 bytes to about 2.3 KB.
+- **Sealed sender:** once two people have exchanged profiles, their messages, receipts and
+  reactions are posted without logging in, wrapped for the recipient's identity key, so the server
+  doesn't learn who sent them.
+- **Reliable control messages:** receipts, reactions and profile updates wait in an encrypted outbox
+  until the server confirms them, so they survive going offline.
 
 ### Server
-- Rate limits (429 with `Retry-After`; WebSocket error code 5), `KUANTUM_TRUST_PROXY` for Caddy.
-- Access keys, `POST /v1/sealed/{username}`, and presence (online / last seen, contacts only).
-- 128 KiB envelopes; attachments up to 110 MiB, streamed to and from disk.
+- **Rate limiting:** per IP and per account (429 with `Retry-After`; WebSocket error code 5).
+  `KUANTUM_TRUST_PROXY=1` takes the client IP from Caddy's `X-Forwarded-For`.
+- **New endpoints:** access keys, `POST /v1/sealed/{username}` and presence.
+- **Bigger limits:** 128 KiB envelopes; attachments up to 110 MiB, streamed to and from disk.
+
+### Fixes
+- **New chat:** starting a chat from the New sheet sometimes didn't open it.
+- **Voice messages:** long-pressing the play button opens the message menu.
+
+### Distribution
+- **Download website** (`website/`, deployed on Vercel) replaces GitHub releases for downloads.
 
 ## 0.1.0-alpha.2 - 2026-11-05
 

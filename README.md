@@ -221,12 +221,12 @@ The universal release APK is about 10 MB, mostly SQLCipher's native library stor
 |---|---|
 | Loading | App icon springs in, "Made with ♥ by Kunal Sharma" |
 | Welcome | Name and username; generates keys on the phone, registers, uploads prekeys |
-| Chats / Contacts | Segmented list, profile photos in Material shapes, unread badges, ticks, typing |
-| Chat | Grouped bubbles, day chips, replies, blurred long-press menu, morphing send button |
-| Contact profile | Photo, name, about, birthday |
+| Chats / Contacts | Segmented list, profile photos, unread badges, ticks, typing; search across all messages |
+| Chat | Paged history, grouped bubbles, reactions, swipe to reply, voice messages, links, in-chat search, online / last seen, blurred long-press menu |
+| Contact profile | Photo (tap for full screen), name, about, birthday |
 | Settings | Profile card, connected toggle-button theme picker, dynamic colour, delete account |
-| Edit profile | Photo (square-cropped, ≤ 36 KB), name, about, birthday picker |
-| Privacy and Security | All technical detail: encryption overview, identity key, server, prekeys, safety numbers with *mark as verified* |
+| Edit profile | Photo (square-cropped, 640 px, ≤ 80 KB), name, about, birthday picker |
+| Privacy and Security | Last-seen switch, safety numbers with QR show/scan and *mark as verified*, identity key, server, prekeys, how it works |
 
 Profiles travel end-to-end encrypted as a `profile` payload inside a normal envelope. They're sent to
 every contact you've written to, and again whenever you change your profile, and they're marked as
@@ -240,7 +240,15 @@ Under the hood:
   sealed by the Keystore key. An unencrypted database from an older build is encrypted in place on
   first launch (`sqlcipher_export`). Deleting the account destroys both the database and its key.
 - **Delivery:** the WebSocket reconnects automatically. Messages written offline are sent on reconnect.
-- **Receipts and typing:** delivered/read receipts and typing indicators travel encrypted like messages.
+  To contacts who have shared their access key (inside their encrypted profile), every envelope is
+  sent sealed: wrapped for their identity key and posted to `/v1/sealed/{username}` without logging in.
+- **Receipts, reactions and typing** travel encrypted like messages. Receipts, reactions and profile
+  updates wait in an outbox table until the server confirms them.
+- **Reads:** the database exposes Flows that re-run only when a write touches what they show (each
+  write names the keys it invalidates: the chat list, one chat's messages, one contact, ...).
+  Chats load 60 messages at a time.
+- **Voice messages:** AAC in MP4, 64 kbit/s mono, with 48 loudness samples for the waveform; played
+  from decrypted memory through a `MediaDataSource`, never written to disk decrypted.
 - **Key maintenance:** one-time prekeys are topped up below 20, and the signed prekey rotates weekly.
 
 ### Run it locally
