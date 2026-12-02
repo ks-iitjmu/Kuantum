@@ -2,12 +2,15 @@
 //!
 //! Wire format of an encrypted message (`Envelope::encode`):
 //! ```text
-//! version(1) = 1 | type(1)
+//! version(1) = 2 | type(1)
 //!   type 1 (prekey):  PqxdhHeader | MessageHeader | ciphertext
 //!   type 2 (message): MessageHeader | ciphertext
 //! PqxdhHeader   = identity(32) ephemeral(32) kem_ct(1568) spk_id(4) kem_id(4) has_opk(1) [opk_id(4)]
-//! MessageHeader = ratchet_pub(32) pn(4) n(4)
+//! MessageHeader = ratchet_pub(32) pn(4) n(4) ratchet_kem_pk(1184) has_kem_ct(1) [ratchet_kem_ct(1088)]
 //! ```
+//!
+//! Version 1 (before the KEM ratchet) envelopes and session state are rejected with
+//! `Error::Decode`; such sessions must be discarded and set up again.
 
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
@@ -18,10 +21,10 @@ use crate::error::{Error, Result};
 use crate::pqxdh::{self, PqxdhHeader, PreKeyBundle};
 use crate::ratchet::{DoubleRatchet, HEADER_LEN, MessageHeader};
 
-const ENVELOPE_VERSION: u8 = 1;
+const ENVELOPE_VERSION: u8 = 2;
 const TYPE_PREKEY: u8 = 1;
 const TYPE_MESSAGE: u8 = 2;
-const SESSION_VERSION: u8 = 1;
+const SESSION_VERSION: u8 = 2;
 const AEAD_TAG_LEN: usize = 16;
 
 /// An encrypted message as it travels over the network. The server only sees these bytes.

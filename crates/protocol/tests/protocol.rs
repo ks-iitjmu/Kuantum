@@ -1,4 +1,7 @@
-use kuantum_protocol::{Account, Envelope, Error, PreKeyBundle, PreKeyUpload, Session, safety_number};
+use kuantum_protocol::{
+    Account, Envelope, Error, PreKeyBundle, PreKeyUpload, RATCHET_KEM_CIPHERTEXT_LEN, RATCHET_KEM_PUBLIC_KEY_LEN,
+    Session, safety_number,
+};
 
 /// Minimal stand-in for the real server: hands out each one-time key at most once.
 struct FakeServer {
@@ -225,4 +228,177 @@ fn safety_numbers() {
     assert_eq!(from_alice.len(), 60 + 11);
     let mallory = Account::create(0);
     assert_ne!(safety_number(&mallory.identity_key(), "alice", &bob.identity_key(), "bob"), from_alice);
+}
+
+// ---- Post-quantum (KEM) ratchet ----
+
+#[test]
+fn kem_ratchet_rotates_with_every_dh_step() {
+    let (mut a, mut b) = handshake();
+    let first = send(&mut a, "again");
+    assert!(first.header.kem_ct.is_none()); // initiator's first chain: covered by PQXDH
+    recv(&mut b, &first);
+
+    let reply = send(&mut b, "reply");
+    let reply2 = send(&mut b, "reply 2");
+    assert_eq!(reply.header.kem_pk.len(), RATCHET_KEM_PUBLIC_KEY_LEN);
+    assert_eq!(reply.header.kem_ct.as_ref().map(Vec::len), Some(RATCHET_KEM_CIPHERTEXT_LEN));
+    // Every message of a chain repeats the same KEM fields.
+    assert_eq!((&reply.header.kem_pk, &reply.header.kem_ct), (&reply2.header.kem_pk, &reply2.header.kem_ct));
+    recv(&mut a, &reply);
+    recv(&mut a, &reply2);
+
+    let back = send(&mut a, "back");
+    assert!(back.header.kem_ct.is_some());
+    assert_ne!(back.header.kem_pk, first.header.kem_pk);
+    recv(&mut b, &back);
+    let next = send(&mut b, "next");
+    assert_ne!(next.header.kem_pk, reply.header.kem_pk);
+    assert_ne!(next.header.kem_ct, reply.header.kem_ct);
+    recv(&mut a, &next);
+}
+
+#[test]
+fn long_conversation_with_many_direction_changes() {
+    let (mut a, mut b) = handshake();
+    // Deterministic pseudo-random burst lengths, including empty bursts.
+    let mut x = 12345u32;
+    for round in 0..60 {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let burst = (x >> 16) % 4;
+        let (from, to) = if round % 2 == 0 { (&mut a, &mut b) } else { (&mut b, &mut a) };
+        for i in 0..burst {
+            let text = format!("r{round} m{i}");
+            assert_eq!(recv(to, &send(from, &text)), text);
+        }
+    }
+}
+
+#[test]
+fn out_of_order_and_lost_messages_across_several_kem_steps() {
+    let (mut a, mut b) = handshake();
+    recv(&mut a, &send(&mut b, "sync"));
+
+    // Three chains from Alice, each answered by Bob; the newest message of each arrives first.
+    let mut held = Vec::new();
+    for chain in 0..3 {
+        let msgs: Vec<_> = (0..3).map(|i| send(&mut a, &format!("c{chain} m{i}"))).collect();
+        assert_eq!(recv(&mut b, &msgs[2]), format!("c{chain} m2"));
+        held.push((msgs[0].clone(), format!("c{chain} m0")));
+        // msgs[1] of every chain is lost.
+        assert_eq!(recv(&mut a, &send(&mut b, &format!("ack {chain}"))), format!("ack {chain}"));
+    }
+    // A chain from Bob that Alice receives in reverse order, minus its last message.
+    let bob_msgs: Vec<_> = (0..4).map(|i| send(&mut b, &format!("b{i}"))).collect();
+    for (i, m) in bob_msgs.iter().enumerate().take(3).rev() {
+        assert_eq!(recv(&mut a, m), format!("b{i}"));
+    }
+    // Late messages from old chains still decrypt.
+    for (m, text) in held.iter().rev() {
+        assert_eq!(&recv(&mut b, m), text);
+    }
+    assert_eq!(recv(&mut b, &send(&mut a, "still fine")), "still fine");
+    assert_eq!(recv(&mut a, &send(&mut b, "yes")), "yes");
+}
+
+#[test]
+fn tampering_with_kem_fields_is_rejected_and_state_survives() {
+    let (mut a, mut b) = handshake();
+    recv(&mut a, &send(&mut b, "sync"));
+    let first = send(&mut a, "new chain"); // triggers a DH + KEM step at Bob
+    let second = send(&mut a, "same chain");
+    assert!(first.header.kem_ct.is_some());
+
+    let mut bad = first.clone();
+    bad.header.kem_ct.as_mut().unwrap()[100] ^= 1; // decapsulates to a different secret
+    assert_eq!(b.decrypt(&bad), Err(Error::DecryptionFailed));
+
+    let mut bad = first.clone();
+    bad.header.kem_ct = None; // downgrade to a DH-only step
+    assert_eq!(b.decrypt(&bad), Err(Error::DecryptionFailed));
+
+    let mut bad = first.clone();
+    bad.header.kem_pk[0] ^= 1; // a substituted key would receive Bob's next KEM secret
+    assert!(b.decrypt(&bad).is_err());
+
+    // An invalid presence flag on the wire.
+    let mut wire = first.encode();
+    let flag_at = wire.len() - first.ciphertext.len() - RATCHET_KEM_CIPHERTEXT_LEN - 1;
+    assert_eq!(wire[flag_at], 1);
+    wire[flag_at] = 2;
+    assert!(Envelope::decode(&wire).is_err());
+
+    assert_eq!(recv(&mut b, &first), "new chain");
+    let mut bad = second.clone();
+    bad.header.kem_pk[5] ^= 1; // fast path: the header is authenticated as associated data
+    assert_eq!(b.decrypt(&bad), Err(Error::DecryptionFailed));
+    let mut bad = second.clone();
+    bad.header.kem_ct.as_mut().unwrap()[0] ^= 1;
+    assert_eq!(b.decrypt(&bad), Err(Error::DecryptionFailed));
+    assert_eq!(recv(&mut b, &second), "same chain");
+    assert_eq!(recv(&mut a, &send(&mut b, "ok")), "ok");
+}
+
+#[test]
+fn kem_ciphertext_on_the_initiators_first_chain_is_rejected() {
+    let alice = Account::create(1);
+    let mut bob = Account::create(1);
+    let mut server = FakeServer::register(&bob);
+    let mut a = Session::initiate(&alice, &server.fetch_bundle()).unwrap();
+    let mut first = send(&mut a, "hi");
+    first.header.kem_ct = Some(vec![0u8; RATCHET_KEM_CIPHERTEXT_LEN]);
+    assert_eq!(Session::respond(&mut bob, &first).err(), Some(Error::DecryptionFailed));
+}
+
+#[test]
+fn persistence_across_kem_steps() {
+    let (mut a, mut b) = handshake();
+    for round in 0..5 {
+        // Save and restore both sides around every step, with messages in flight.
+        let in_flight = send(&mut a, &format!("a{round}"));
+        let late = send(&mut a, &format!("late a{round}"));
+        a = Session::from_bytes(&a.to_bytes()).unwrap();
+        b = Session::from_bytes(&b.to_bytes()).unwrap();
+        assert_eq!(recv(&mut b, &in_flight), format!("a{round}"));
+        let reply = send(&mut b, &format!("b{round}"));
+        b = Session::from_bytes(&b.to_bytes()).unwrap();
+        assert_eq!(recv(&mut a, &reply), format!("b{round}"));
+        assert_eq!(recv(&mut b, &late), format!("late a{round}"));
+    }
+}
+
+#[test]
+fn old_version_state_and_envelopes_are_rejected() {
+    let (mut a, b) = handshake();
+    let mut envelope = send(&mut a, "x").encode();
+    assert_eq!(envelope[0], 2);
+    envelope[0] = 1;
+    assert_eq!(Envelope::decode(&envelope), Err(Error::Decode("envelope")));
+
+    let mut state = b.to_bytes().to_vec();
+    assert_eq!(state[0], 2);
+    state[0] = 1;
+    assert_eq!(Session::from_bytes(&state).err(), Some(Error::Decode("session")));
+
+    // Shaped like a version 1 message (no KEM fields): version, type, dh, pn, n, ciphertext.
+    let mut v1 = vec![1u8, 2];
+    v1.extend_from_slice(&[9u8; 32 + 4 + 4 + 40]);
+    assert_eq!(Envelope::decode(&v1), Err(Error::Decode("envelope")));
+    assert!(Session::from_bytes(&[1u8; 200]).is_err());
+}
+
+#[test]
+fn envelope_sizes() {
+    let alice = Account::create(1);
+    let mut bob = Account::create(1);
+    let mut server = FakeServer::register(&bob);
+    let mut a = Session::initiate(&alice, &server.fetch_bundle()).unwrap();
+    let text = b"hey, are we still meeting at 6?";
+    let prekey = a.encrypt(text).unwrap().encode();
+    let (mut b, _) = Session::respond(&mut bob, &Envelope::decode(&prekey).unwrap()).unwrap();
+    let normal = b.encrypt(text).unwrap().encode();
+    // version + type + header (dh, pn, n, KEM key, flag, KEM ciphertext) + GCM tag
+    assert_eq!(normal.len() - text.len(), 2 + 32 + 8 + 1184 + 1 + 1088 + 16);
+    // PQXDH header (ML-KEM-1024 ciphertext, one-time prekey id), no ratchet KEM ciphertext yet.
+    assert_eq!(prekey.len() - text.len(), 2 + (32 + 32 + 1568 + 4 + 4 + 5) + (32 + 8 + 1184 + 1) + 16);
 }

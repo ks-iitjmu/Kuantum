@@ -1,8 +1,20 @@
-//! Double Ratchet, following <https://signal.org/docs/specifications/doubleratchet/>.
+//! Double Ratchet, following <https://signal.org/docs/specifications/doubleratchet/>, with an
+//! ML-KEM-768 step added to every DH ratchet step.
 //!
-//! The root key is seeded from the PQXDH output, so even if X25519 is later broken by a quantum
-//! computer, an attacker who only recorded traffic cannot rebuild the chain: every root-key step
-//! mixes in the previous (post-quantum protected) root key.
+//! The root key is seeded from the PQXDH output, so an attacker who only recorded traffic cannot
+//! rebuild the chain even with a quantum computer. The KEM steps extend this to post-compromise
+//! security: after a state compromise, the next round trip heals the session against a quantum
+//! attacker too, not just a classical one.
+//!
+//! Each party advertises a ratchet KEM public key next to its ratchet DH key. When a party starts a
+//! new sending chain, it encapsulates to the peer's latest KEM key and repeats the ciphertext in
+//! every header of that chain (so out-of-order delivery works); the receiver decapsulates with the
+//! matching secret key before replacing it:
+//!
+//! ```text
+//! RK, CK = KDF_RK(RK, DH(DHs, DHr) || SS)    SS omitted only for the initiator's first chain,
+//!                                            which the PQXDH secret already covers
+//! ```
 
 use std::collections::VecDeque;
 
@@ -10,7 +22,10 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::codec::{Reader, Writer};
-use crate::crypto::{DhKeyPair, Secret32, aead_open, aead_seal, hkdf_sha256, hmac_sha256};
+use crate::crypto::{
+    DhKeyPair, RATCHET_KEM_CIPHERTEXT_LEN, RATCHET_KEM_PUBLIC_KEY_LEN, RatchetKemKeyPair, Secret32, aead_open,
+    aead_seal, hkdf_sha256, hmac_sha256, ratchet_kem_encapsulate,
+};
 use crate::error::{Error, Result};
 
 const MAX_SKIP: u32 = 1000; // max messages skipped within one chain
@@ -18,24 +33,41 @@ const MAX_STORED_SKIPPED_KEYS: usize = 2000; // cap across all chains, oldest ev
 
 const RK_INFO: &[u8] = b"Kuantum_DoubleRatchet_RootKey";
 const MK_INFO: &[u8] = b"Kuantum_DoubleRatchet_MessageKey";
-const STATE_VERSION: u8 = 1;
+const STATE_VERSION: u8 = 2;
 
-pub(crate) const HEADER_LEN: usize = 32 + 4 + 4;
+/// Encoded header length when it carries a KEM ciphertext (every chain but the initiator's first).
+pub(crate) const HEADER_LEN: usize = 32 + 4 + 4 + RATCHET_KEM_PUBLIC_KEY_LEN + 1 + RATCHET_KEM_CIPHERTEXT_LEN;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageHeader {
-    pub dh: [u8; 32], // sender's current ratchet public key
-    pub pn: u32,      // length of the sender's previous sending chain
-    pub n: u32,       // message number in the current sending chain
+    pub dh: [u8; 32],            // sender's current ratchet public key
+    pub pn: u32,                 // length of the sender's previous sending chain
+    pub n: u32,                  // message number in the current sending chain
+    pub kem_pk: Vec<u8>,         // sender's current ratchet KEM public key (ML-KEM-768)
+    pub kem_ct: Option<Vec<u8>>, // encapsulated to the receiver's KEM key; same for the whole chain
 }
 
 impl MessageHeader {
     pub(crate) fn write(&self, w: &mut Writer) {
-        w.raw(&self.dh).u32(self.pn).u32(self.n);
+        w.raw(&self.dh).u32(self.pn).u32(self.n).raw(&self.kem_pk);
+        match &self.kem_ct {
+            Some(ct) => w.u8(1).raw(ct),
+            None => w.u8(0),
+        };
     }
 
     pub(crate) fn read(r: &mut Reader) -> Result<Self> {
-        Ok(Self { dh: r.array()?, pn: r.u32()?, n: r.u32()? })
+        Ok(Self {
+            dh: r.array()?,
+            pn: r.u32()?,
+            n: r.u32()?,
+            kem_pk: r.raw(RATCHET_KEM_PUBLIC_KEY_LEN)?.to_vec(),
+            kem_ct: match r.u8()? {
+                0 => None,
+                1 => Some(r.raw(RATCHET_KEM_CIPHERTEXT_LEN)?.to_vec()),
+                _ => return Err(Error::Decode("message header")),
+            },
+        })
     }
 }
 
@@ -48,30 +80,35 @@ struct SkippedKey {
 
 #[derive(Clone)]
 pub(crate) struct DoubleRatchet {
-    dh_self: DhKeyPair,           // DHs
-    dh_remote: Option<[u8; 32]>,  // DHr
-    root_key: Secret32,           // RK
-    send_chain: Option<Secret32>, // CKs
-    recv_chain: Option<Secret32>, // CKr
-    send_count: u32,              // Ns
-    recv_count: u32,              // Nr
-    prev_send_count: u32,         // PN
+    dh_self: DhKeyPair,                  // DHs
+    dh_remote: Option<[u8; 32]>,         // DHr
+    kem_self: Option<RatchetKemKeyPair>, // advertised in our headers; none until the responder's first step
+    kem_ct_send: Option<Vec<u8>>,        // KEM ciphertext belonging to our current sending chain
+    root_key: Secret32,                  // RK
+    send_chain: Option<Secret32>,        // CKs
+    recv_chain: Option<Secret32>,        // CKr
+    send_count: u32,                     // Ns
+    recv_count: u32,                     // Nr
+    prev_send_count: u32,                // PN
     skipped: VecDeque<SkippedKey>,
     associated_data: Vec<u8>,
 }
 
 impl DoubleRatchet {
-    /// Alice: Bob's signed prekey acts as his first ratchet public key.
+    /// Alice: Bob's signed prekey acts as his first ratchet public key. Bob has no ratchet KEM key
+    /// yet, so this first chain is protected by the PQXDH secret alone.
     pub fn init_initiator(
         shared_key: &Secret32,
         remote_ratchet_key: [u8; 32],
         associated_data: Vec<u8>,
     ) -> Result<Self> {
         let dh_self = DhKeyPair::generate();
-        let (root_key, send_chain) = kdf_root(shared_key, &*dh_self.dh(&remote_ratchet_key)?);
+        let (root_key, send_chain) = kdf_root(shared_key, &*dh_self.dh(&remote_ratchet_key)?, None);
         Ok(Self {
             dh_self,
             dh_remote: Some(remote_ratchet_key),
+            kem_self: Some(RatchetKemKeyPair::generate()),
+            kem_ct_send: None,
             root_key,
             send_chain: Some(send_chain),
             recv_chain: None,
@@ -88,6 +125,8 @@ impl DoubleRatchet {
         Self {
             dh_self: own_ratchet_key,
             dh_remote: None,
+            kem_self: None,
+            kem_ct_send: None,
             root_key: shared_key.clone(),
             send_chain: None,
             recv_chain: None,
@@ -100,16 +139,26 @@ impl DoubleRatchet {
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<(MessageHeader, Vec<u8>)> {
-        let chain = self.send_chain.as_mut().ok_or(Error::NotReadyToSend)?;
+        let (Some(chain), Some(kem_self)) = (self.send_chain.as_mut(), &self.kem_self) else {
+            return Err(Error::NotReadyToSend);
+        };
         let message_key = kdf_chain(chain);
-        let header = MessageHeader { dh: self.dh_self.public, pn: self.prev_send_count, n: self.send_count };
+        let header = MessageHeader {
+            dh: self.dh_self.public,
+            pn: self.prev_send_count,
+            n: self.send_count,
+            kem_pk: kem_self.public.clone(),
+            kem_ct: self.kem_ct_send.clone(),
+        };
         self.send_count = self.send_count.checked_add(1).ok_or(Error::TooManySkipped)?;
-        Ok((header, seal(&message_key, plaintext, &self.ad_for(&header))))
+        let ciphertext = seal(&message_key, plaintext, &self.ad_for(&header));
+        Ok((header, ciphertext))
     }
 
     /// On any error the state is left untouched, so forged messages cannot desynchronise us.
     pub fn decrypt(&mut self, header: &MessageHeader, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        // Common case: next message in the current receiving chain. No clone needed.
+        // Common case: next message in the current receiving chain. No clone, no KEM operations;
+        // the header's KEM fields are authenticated as associated data.
         if self.dh_remote.is_some_and(|dh| bool::from(dh.ct_eq(&header.dh)))
             && header.n == self.recv_count
             && let Some(chain) = &self.recv_chain
@@ -137,7 +186,7 @@ impl DoubleRatchet {
 
         if !self.dh_remote.is_some_and(|dh| bool::from(dh.ct_eq(&header.dh))) {
             self.skip_message_keys(header.pn)?;
-            self.dh_ratchet_step(header.dh)?;
+            self.dh_ratchet_step(header)?;
         }
         self.skip_message_keys(header.n)?;
 
@@ -164,14 +213,26 @@ impl DoubleRatchet {
         Ok(())
     }
 
-    fn dh_ratchet_step(&mut self, remote: [u8; 32]) -> Result<()> {
+    fn dh_ratchet_step(&mut self, header: &MessageHeader) -> Result<()> {
+        // Decapsulate with the KEM key the peer saw in our headers, before replacing it. Once we
+        // have advertised a key, every new chain from the peer must carry a ciphertext for it.
+        let kem_recv = match (&self.kem_self, &header.kem_ct) {
+            (Some(kem), Some(ct)) => Some(kem.decapsulate(ct)?),
+            (None, None) => None,
+            _ => return Err(Error::DecryptionFailed),
+        };
+        let remote = header.dh;
         self.prev_send_count = self.send_count;
         self.send_count = 0;
         self.recv_count = 0;
         self.dh_remote = Some(remote);
-        let (root_key, recv_chain) = kdf_root(&self.root_key, &*self.dh_self.dh(&remote)?);
+        let (root_key, recv_chain) = kdf_root(&self.root_key, &*self.dh_self.dh(&remote)?, kem_recv.as_ref());
+
         self.dh_self = DhKeyPair::generate();
-        let (root_key, send_chain) = kdf_root(&root_key, &*self.dh_self.dh(&remote)?);
+        self.kem_self = Some(RatchetKemKeyPair::generate());
+        let (kem_ct, kem_send) = ratchet_kem_encapsulate(&header.kem_pk)?;
+        let (root_key, send_chain) = kdf_root(&root_key, &*self.dh_self.dh(&remote)?, Some(&kem_send));
+        self.kem_ct_send = Some(kem_ct);
         self.root_key = root_key;
         self.recv_chain = Some(recv_chain);
         self.send_chain = Some(send_chain);
@@ -191,6 +252,15 @@ impl DoubleRatchet {
         w.u8(STATE_VERSION);
         w.raw(&**self.dh_self.secret());
         write_opt32(w, self.dh_remote.as_ref());
+        // ML-KEM keys are stored as 64-byte seeds; the public key is recomputed on load.
+        match &self.kem_self {
+            Some(k) => w.u8(1).raw(k.seed()),
+            None => w.u8(0),
+        };
+        match &self.kem_ct_send {
+            Some(ct) => w.u8(1).raw(ct),
+            None => w.u8(0),
+        };
         w.raw(&*self.root_key);
         write_opt32(w, self.send_chain.as_deref());
         write_opt32(w, self.recv_chain.as_deref());
@@ -206,6 +276,16 @@ impl DoubleRatchet {
         r.version(STATE_VERSION)?;
         let dh_self = DhKeyPair::from_secret(Zeroizing::new(r.array()?));
         let dh_remote = read_opt32(r)?.map(|k| *k);
+        let kem_self = match r.u8()? {
+            0 => None,
+            1 => Some(RatchetKemKeyPair::from_seed(Zeroizing::new(r.array()?))),
+            _ => return Err(Error::Decode("ratchet state")),
+        };
+        let kem_ct_send = match r.u8()? {
+            0 => None,
+            1 => Some(r.raw(RATCHET_KEM_CIPHERTEXT_LEN)?.to_vec()),
+            _ => return Err(Error::Decode("ratchet state")),
+        };
         let root_key = Zeroizing::new(r.array()?);
         let send_chain = read_opt32(r)?;
         let recv_chain = read_opt32(r)?;
@@ -219,6 +299,8 @@ impl DoubleRatchet {
         Ok(Self {
             dh_self,
             dh_remote,
+            kem_self,
+            kem_ct_send,
             root_key,
             send_chain,
             recv_chain,
@@ -246,10 +328,20 @@ fn read_opt32(r: &mut Reader) -> Result<Option<Secret32>> {
     }
 }
 
-/// KDF_RK: HKDF keyed by the root key, input = DH output. Returns (new root key, chain key).
-fn kdf_root(root_key: &[u8; 32], dh_out: &[u8; 32]) -> (Secret32, Secret32) {
+/// KDF_RK: HKDF keyed by the root key, input = DH output || KEM shared secret (when present).
+/// Returns (new root key, chain key).
+fn kdf_root(root_key: &[u8; 32], dh_out: &[u8; 32], kem_out: Option<&Secret32>) -> (Secret32, Secret32) {
+    let mut ikm = Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(dh_out);
+    let ikm_len = match kem_out {
+        Some(ss) => {
+            ikm[32..].copy_from_slice(&**ss);
+            64
+        }
+        None => 32,
+    };
     let mut okm = Zeroizing::new([0u8; 64]);
-    hkdf_sha256(root_key, dh_out, RK_INFO, &mut *okm);
+    hkdf_sha256(root_key, &ikm[..ikm_len], RK_INFO, &mut *okm);
     let (rk, ck) = okm.split_at(32);
     (Zeroizing::new(rk.try_into().unwrap()), Zeroizing::new(ck.try_into().unwrap()))
 }

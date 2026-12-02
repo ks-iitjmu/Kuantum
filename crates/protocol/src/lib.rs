@@ -1,7 +1,8 @@
 //! Kuantum protocol: post-quantum, Signal-style end-to-end encryption.
 //!
 //! * [`pqxdh`]: session setup with X25519 + ML-KEM-1024 (Signal's PQXDH)
-//! * Double Ratchet: per-message keys with forward secrecy and post-compromise security
+//! * Double Ratchet with an ML-KEM-768 step on every DH step: per-message keys with forward
+//!   secrecy and post-compromise security, against quantum attackers too
 //! * [`Account`]: identity + prekeys (device only); [`Session`]: one conversation
 //!
 //! ```
@@ -40,7 +41,9 @@ mod session;
 
 pub use account::{Account, DEFAULT_ONE_TIME_KEYS, PreKeyUpload};
 pub use attachment::{EncryptedAttachment, decrypt_attachment, encrypt_attachment};
-pub use crypto::{IdentityKeyPair, KEM_CIPHERTEXT_LEN, KEM_PUBLIC_KEY_LEN};
+pub use crypto::{
+    IdentityKeyPair, KEM_CIPHERTEXT_LEN, KEM_PUBLIC_KEY_LEN, RATCHET_KEM_CIPHERTEXT_LEN, RATCHET_KEM_PUBLIC_KEY_LEN,
+};
 pub use error::{Error, Result};
 pub use fingerprint::safety_number;
 pub use pqxdh::{KemPreKeyPublic, OneTimePreKeyPublic, PreKeyBundle, SignedPreKeyPublic};

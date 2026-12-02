@@ -5,7 +5,7 @@
 //! |---------------------|------------------------------------|-----------------|
 //! | Identity signatures | Ed25519                            | `ed25519-dalek` |
 //! | Diffie-Hellman      | X25519                             | `x25519-dalek`  |
-//! | Post-quantum KEM    | ML-KEM-1024 (FIPS 203)             | `ml-kem`        |
+//! | Post-quantum KEM    | ML-KEM-1024 (PQXDH), ML-KEM-768 (ratchet), FIPS 203 | `ml-kem` |
 //! | KDF / MAC           | HKDF, HMAC over SHA-256 / SHA-512  | `hkdf`, `hmac`, `sha2` |
 //! | AEAD                | AES-256-GCM                        | `aes-gcm`       |
 //! | Randomness          | OS CSPRNG                          | `getrandom`     |
@@ -16,7 +16,8 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac as _};
 use ml_kem::{
-    Decapsulate as _, DecapsulationKey, Encapsulate as _, EncapsulationKey, KeyExport as _, MlKem1024, TryKeyInit as _,
+    Decapsulate as _, DecapsulationKey, Encapsulate as _, EncapsulationKey, KeyExport as _, MlKem768, MlKem1024,
+    TryKeyInit as _,
 };
 use sha2::{Sha256, Sha512};
 use subtle::ConstantTimeEq as _;
@@ -27,6 +28,9 @@ use crate::error::{Error, Result};
 pub const KEM_PUBLIC_KEY_LEN: usize = 1568;
 pub const KEM_CIPHERTEXT_LEN: usize = 1568;
 pub const KEM_SEED_LEN: usize = 64;
+/// ML-KEM-768 sizes, used by the Double Ratchet (sent with every message, so smaller than PQXDH's).
+pub const RATCHET_KEM_PUBLIC_KEY_LEN: usize = 1184;
+pub const RATCHET_KEM_CIPHERTEXT_LEN: usize = 1088;
 
 /// A 32-byte secret that is wiped from memory when dropped.
 pub type Secret32 = Zeroizing<[u8; 32]>;
@@ -163,6 +167,44 @@ impl KemKeyPair {
 /// Returns (ciphertext, shared secret).
 pub(crate) fn kem_encapsulate(public_key: &[u8]) -> Result<(Vec<u8>, Secret32)> {
     let ek = EncapsulationKey::<MlKem1024>::new_from_slice(public_key).map_err(|_| Error::InvalidKey)?;
+    let (ciphertext, shared) = ek.encapsulate();
+    Ok((ciphertext.to_vec(), Zeroizing::new(shared.into())))
+}
+
+// ---------------------------------------------------------------------------------------------
+// ML-KEM-768 for the Double Ratchet's KEM steps. Also stored as a 64-byte seed.
+
+#[derive(Clone)]
+pub struct RatchetKemKeyPair {
+    pub public: Vec<u8>,
+    seed: Zeroizing<[u8; KEM_SEED_LEN]>,
+}
+
+impl RatchetKemKeyPair {
+    pub fn generate() -> Self {
+        Self::from_seed(Zeroizing::new(random()))
+    }
+
+    pub fn from_seed(seed: Zeroizing<[u8; KEM_SEED_LEN]>) -> Self {
+        let dk = DecapsulationKey::<MlKem768>::from_seed((*seed).into());
+        let public = dk.encapsulation_key().to_bytes().to_vec();
+        Self { public, seed }
+    }
+
+    pub(crate) fn seed(&self) -> &[u8; KEM_SEED_LEN] {
+        &self.seed
+    }
+
+    pub(crate) fn decapsulate(&self, ciphertext: &[u8]) -> Result<Secret32> {
+        let dk = DecapsulationKey::<MlKem768>::from_seed((*self.seed).into());
+        let shared = dk.decapsulate_slice(ciphertext).map_err(|_| Error::Decode("KEM ciphertext"))?;
+        Ok(Zeroizing::new(shared.into()))
+    }
+}
+
+/// Returns (ciphertext, shared secret).
+pub(crate) fn ratchet_kem_encapsulate(public_key: &[u8]) -> Result<(Vec<u8>, Secret32)> {
+    let ek = EncapsulationKey::<MlKem768>::new_from_slice(public_key).map_err(|_| Error::InvalidKey)?;
     let (ciphertext, shared) = ek.encapsulate();
     Ok((ciphertext.to_vec(), Zeroizing::new(shared.into())))
 }
