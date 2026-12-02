@@ -4,6 +4,8 @@
 //! * Double Ratchet with an ML-KEM-768 step on every DH step: per-message keys with forward
 //!   secrecy and post-compromise security, against quantum attackers too
 //! * [`seal`] / [`unseal`]: sealed sender, which hides the sender from the server
+//! * Attachments: [`encrypt_attachment`] (format 1, in memory) and [`AttachmentEncryptor`] /
+//!   [`AttachmentDecryptor`] (format 2, streaming in 64 KiB chunks)
 //! * [`Account`]: identity + prekeys (device only); [`Session`]: one conversation
 //!
 //! ```
@@ -32,6 +34,7 @@
 
 mod account;
 mod attachment;
+mod attachment_stream;
 mod codec;
 mod crypto;
 mod error;
@@ -43,6 +46,7 @@ mod session;
 
 pub use account::{Account, DEFAULT_ONE_TIME_KEYS, PreKeyUpload};
 pub use attachment::{EncryptedAttachment, decrypt_attachment, encrypt_attachment};
+pub use attachment_stream::{ATTACHMENT_CHUNK_SIZE, AttachmentDecryptor, AttachmentEncryptor, StreamedAttachment};
 pub use crypto::{
     IdentityKeyPair, KEM_CIPHERTEXT_LEN, KEM_PUBLIC_KEY_LEN, RATCHET_KEM_CIPHERTEXT_LEN, RATCHET_KEM_PUBLIC_KEY_LEN,
 };
