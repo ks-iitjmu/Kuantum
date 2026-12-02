@@ -20,6 +20,15 @@ class Settings(context: Context) {
     private val _dynamicColor = MutableStateFlow(prefs.getBoolean("dynamic_color", false))
     val dynamicColor: StateFlow<Boolean> = _dynamicColor.asStateFlow()
 
+    /** Show our online status and last seen to contacts (and, in return, see theirs). */
+    private val _showPresence = MutableStateFlow(prefs.getBoolean("show_presence", true))
+    val showPresence: StateFlow<Boolean> = _showPresence.asStateFlow()
+
+    fun setShowPresence(show: Boolean) {
+        _showPresence.value = show
+        prefs.edit { putBoolean("show_presence", show) }
+    }
+
     fun setThemeMode(mode: ThemeMode) {
         _themeMode.value = mode
         prefs.edit { putString("theme", mode.name) }

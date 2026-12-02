@@ -11,21 +11,23 @@ import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-class TooLargeException : Exception("Files up to 25 MB can be sent")
+class TooLargeException : Exception("Files up to 100 MB can be sent")
 
-/** A picked photo or file, ready to encrypt. */
+/** A picked photo, file or voice message, ready to encrypt. [open] streams its contents. */
 class PreparedMedia(
-    val bytes: ByteArray,
     val mime: String,
     val name: String?,
     val width: Int?,
     val height: Int?,
     val thumbnail: ByteArray?,
+    val durationMs: Long? = null,
+    val waveform: ByteArray? = null,
+    val open: () -> java.io.InputStream,
 )
 
 /** Reads picked content, compresses photos like WhatsApp does, and makes a tiny preview. */
 object Media {
-    const val MAX_BYTES = 25L * 1024 * 1024
+    const val MAX_BYTES = 100L * 1024 * 1024
     private const val PHOTO_MAX_SIDE = 1600
     private const val PHOTO_QUALITY = 82
     private const val THUMB_SIDE = 48
@@ -41,29 +43,17 @@ object Media {
             decode(resolver, uri, PHOTO_MAX_SIDE)?.let { bitmap ->
                 val jpeg = bitmap.jpeg(PHOTO_QUALITY)
                 val thumb = thumbnail(bitmap)
-                return PreparedMedia(jpeg, "image/jpeg", photoName(), bitmap.width, bitmap.height, thumb)
+                return PreparedMedia("image/jpeg", photoName(), bitmap.width, bitmap.height, thumb) { jpeg.inputStream() }
                     .also { bitmap.recycle() }
             }
         }
 
+        // Everything else is streamed from the picker straight into the encryptor (see Messenger).
         if (size > MAX_BYTES) throw TooLargeException()
-        val bytes = resolver.openInputStream(uri)?.use { input ->
-            val out = ByteArrayOutputStream()
-            val buffer = ByteArray(64 * 1024)
-            var total = 0L
-            while (true) {
-                val n = input.read(buffer)
-                if (n < 0) break
-                total += n
-                if (total > MAX_BYTES) throw TooLargeException()
-                out.write(buffer, 0, n)
-            }
-            out.toByteArray()
-        } ?: error("can't read $uri")
-
-        val preview = if (mime.startsWith("image/")) BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
-        return PreparedMedia(bytes, mime, name, preview?.width, preview?.height, preview?.let(::thumbnail))
-            .also { preview?.recycle() }
+        val preview = if (mime.startsWith("image/")) decode(resolver, uri, 1024) else null
+        return PreparedMedia(mime, name, preview?.width, preview?.height, preview?.let(::thumbnail)) {
+            resolver.openInputStream(uri) ?: error("can't read $uri")
+        }.also { preview?.recycle() }
     }
 
     /** Decodes with EXIF rotation applied (API 28+), scaled so the longest side is ≤ [maxSide]. */
@@ -93,11 +83,11 @@ object Media {
 
     /** Centre-cropped square JPEG for a profile photo, small enough to travel inside a message. */
     fun profilePhoto(resolver: ContentResolver, uri: Uri): ByteArray? {
-        val bitmap = decode(resolver, uri, 1024) ?: return null
+        val bitmap = decode(resolver, uri, 1280) ?: return null
         val side = minOf(bitmap.width, bitmap.height)
         val square = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
         var out: ByteArray? = null
-        for ((size, quality) in listOf(384 to 82, 320 to 75, 256 to 70, 192 to 65)) {
+        for ((size, quality) in listOf(640 to 82, 640 to 72, 512 to 72, 448 to 70, 384 to 68, 320 to 65)) {
             val scaled = Bitmap.createScaledBitmap(square, minOf(size, side), minOf(size, side), true)
             out = scaled.jpeg(quality).also { if (scaled !== square) scaled.recycle() }
             if (out.size <= Profile.MAX_PHOTO_BYTES) break

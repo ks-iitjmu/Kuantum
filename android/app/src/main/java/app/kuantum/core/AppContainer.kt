@@ -119,6 +119,7 @@ class AppContainer(private val context: Context) {
         this.foreground = foreground
         val messenger = _messenger.value ?: return
         messenger.inForeground = foreground
+        messenger.setActive(foreground)
         backgroundJob?.cancel()
         if (foreground) {
             messenger.setConnected(true)
@@ -147,7 +148,7 @@ class AppContainer(private val context: Context) {
     }
 
     private fun start(server: String, username: String, password: String, account: KuantumAccount) {
-        val messenger = Messenger(context, db, store, Api(server, http, username, password), username, account, scope, notifier)
+        val messenger = Messenger(context, db, store, settings, Api(server, http, username, password), username, account, scope, notifier)
         messenger.inForeground = foreground
         _messenger.value = messenger
         messenger.start()

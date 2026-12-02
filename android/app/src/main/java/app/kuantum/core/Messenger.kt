@@ -5,39 +5,43 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.util.Log
-import app.kuantum.crypto.decryptAttachment
-import app.kuantum.crypto.encryptAttachment
-import java.io.File
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.withContext
+import app.kuantum.crypto.AttachmentDecryptor
+import app.kuantum.crypto.AttachmentEncryptor
 import app.kuantum.crypto.KuantumAccount
 import app.kuantum.crypto.KuantumException
 import app.kuantum.crypto.KuantumSession
+import app.kuantum.crypto.decryptAttachment
 import app.kuantum.crypto.isPrekeyEnvelope
 import app.kuantum.crypto.prekeyEnvelopeIdentity
 import app.kuantum.crypto.respond
+import app.kuantum.crypto.sealSender
+import app.kuantum.crypto.unsealSender
+import java.io.File
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -49,7 +53,8 @@ enum class ConnectionState { CONNECTING, ONLINE, OFFLINE }
 
 /**
  * The messaging engine: keeps the WebSocket alive, encrypts/decrypts with the Rust protocol,
- * persists every state change, and handles receipts, typing and prekey maintenance.
+ * persists every state change, and handles receipts, reactions, typing, profiles and prekey
+ * maintenance.
  *
  * All protocol state is touched under [lock], and incoming frames are processed one at a time
  * in arrival order.
@@ -58,6 +63,7 @@ class Messenger(
     context: Context,
     val db: Database,
     private val store: SecureStore,
+    private val settings: Settings,
     val api: Api,
     val username: String,
     private val account: KuantumAccount,
@@ -69,6 +75,10 @@ class Messenger(
     private val resolver = context.contentResolver
     private val attachmentDir = File(context.filesDir, ATTACHMENT_DIR).apply { mkdirs() }
     private val openDir = File(context.cacheDir, OPEN_DIR)
+
+    /** Ours to share with contacts (in our profile): lets them reach us with sealed sender and see our presence. */
+    private val accessKey: ByteArray = store.getBytes(KEY_ACCESS_KEY)
+        ?: ByteArray(Profile.ACCESS_KEY_BYTES).also { SecureRandom().nextBytes(it); store.putBytes(KEY_ACCESS_KEY, it) }
 
     /** message id -> upload/download progress (0..1) for attachments in flight. */
     private val _transfers = MutableStateFlow<Map<String, Float>>(emptyMap())
@@ -100,8 +110,6 @@ class Messenger(
     private val drained = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     private val nextSeq = AtomicLong(System.currentTimeMillis() * 1000)
     private val lastTypingSent = HashMap<String, Long>()
-    /** client seq -> (contact, version of our profile) for profile shares the server hasn't confirmed. */
-    private val profileSends = java.util.concurrent.ConcurrentHashMap<Long, Pair<String, Long>>()
     @Volatile private var socket: WebSocket? = null
     private var job: Job? = null
 
@@ -116,6 +124,7 @@ class Messenger(
     fun start() {
         if (job != null) return
         job = scope.launch {
+            launch { runCatching { ensureOwnProfile() }.onFailure { Log.w(TAG, "profile setup failed", it) } }
             launch { for (frame in frames) handle(frame) }
             connectLoop()
         }
@@ -163,10 +172,7 @@ class Messenger(
         scope.launch { lock.withLock { sendText(chat, body, replyTo?.id, replyTo?.preview?.take(120)) } }
     }
 
-    /**
-     * Photo or file: prepared (photos compressed), encrypted with a fresh key, stored locally as the
-     * encrypted blob, uploaded, and then announced in an end-to-end encrypted message.
-     */
+    /** A photo or file picked by the user. Photos are compressed first. */
     fun sendAttachment(chat: String, uri: Uri, caption: String, replyTo: Message? = null) {
         scope.launch {
             val media = try {
@@ -179,35 +185,66 @@ class Messenger(
                 _errors.tryEmit("Couldn't read that file")
                 return@launch
             }
-            val encrypted = encryptAttachment(media.bytes)
-            val id = UUID.randomUUID().toString()
-            blobFile(id).writeBytes(encrypted.blob)
-            val message = Message(
-                id = id,
-                chat = chat,
-                outgoing = true,
-                body = caption,
-                sentAt = System.currentTimeMillis(),
-                status = Status.PENDING,
-                replyTo = replyTo?.id,
-                replyPreview = replyTo?.preview?.take(120),
-                attachment = Attachment(
-                    id = null,
-                    key = encrypted.key,
-                    digest = encrypted.digest,
-                    size = media.bytes.size.toLong(),
-                    mime = media.mime,
-                    name = media.name,
-                    width = media.width,
-                    height = media.height,
-                    thumbnail = media.thumbnail,
-                    state = AttachmentState.UPLOADING,
-                ),
-            )
-            db.ensureContact(chat, null)
-            db.insertMessage(message)
-            uploadAndQueue(message)
+            sendPrepared(chat, media, caption, replyTo)
         }
+    }
+
+    /** A recorded voice message ([file] is deleted once it has been encrypted). */
+    fun sendVoice(chat: String, file: File, durationMs: Long, waveform: ByteArray, replyTo: Message? = null) {
+        scope.launch {
+            val media = PreparedMedia("audio/mp4", VOICE_NAME, null, null, null, durationMs, waveform) { file.inputStream() }
+            try {
+                sendPrepared(chat, media, "", replyTo)
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    /**
+     * Encrypts with a fresh key, stores the encrypted blob locally, uploads it, and then announces
+     * it in an end-to-end encrypted message.
+     */
+    private suspend fun sendPrepared(chat: String, media: PreparedMedia, caption: String, replyTo: Message?) {
+        val id = UUID.randomUUID().toString()
+        val encrypted = try {
+            withContext(Dispatchers.IO) { AttachmentCrypto.encrypt(media.open, blobFile(id)) }
+        } catch (e: TooLargeException) {
+            _errors.tryEmit(e.message!!)
+            return
+        } catch (e: Exception) {
+            Log.w(TAG, "can't encrypt attachment", e)
+            _errors.tryEmit("Couldn't read that file")
+            return
+        }
+        val message = Message(
+            id = id,
+            chat = chat,
+            outgoing = true,
+            body = caption,
+            sentAt = System.currentTimeMillis(),
+            status = Status.PENDING,
+            replyTo = replyTo?.id,
+            replyPreview = replyTo?.preview?.take(120),
+            attachment = Attachment(
+                id = null,
+                key = encrypted.key,
+                digest = encrypted.digest,
+                size = encrypted.size.toLong(),
+                mime = media.mime,
+                name = media.name,
+                width = media.width,
+                height = media.height,
+                thumbnail = media.thumbnail,
+                state = AttachmentState.UPLOADING,
+                format = AttachmentFormat.STREAM,
+                durationMs = media.durationMs,
+                waveform = media.waveform,
+            ),
+        )
+        db.ensureContact(chat, null)
+        db.insertMessage(message)
+        uploadAndQueue(message)
     }
 
     fun retry(failed: Message) {
@@ -229,16 +266,17 @@ class Messenger(
         val serverId = attachment.id ?: return
         if (!inFlight.add(message.id)) return
         scope.launch {
+            val tmp = File(attachmentDir, "${message.id}.part")
             try {
                 db.setAttachmentState(message.id, AttachmentState.DOWNLOADING)
-                val blob = api.downloadAttachment(serverId) { progress(message.id, it) }
-                // Checks the digest and the AES-GCM tag now, so tampering shows up as a failed download.
-                decryptAttachment(blob, attachment.key, attachment.digest, attachment.size.toULong())
-                val tmp = File(attachmentDir, "${message.id}.part").apply { writeBytes(blob) }
+                api.downloadAttachment(serverId, tmp) { progress(message.id, it) }
+                // Checks the digest and the AES-GCM tags now, so tampering shows up as a failed download.
+                check(AttachmentCrypto.verify(tmp, attachment))
                 check(tmp.renameTo(blobFile(message.id)))
                 db.setAttachmentState(message.id, AttachmentState.READY)
             } catch (e: Exception) {
                 Log.w(TAG, "attachment download failed", e)
+                tmp.delete()
                 db.setAttachmentState(message.id, AttachmentState.FAILED)
             } finally {
                 progressDone(message.id)
@@ -252,16 +290,20 @@ class Messenger(
         val attachment = message.attachment ?: return@withContext null
         val file = blobFile(message.id)
         if (!file.exists()) return@withContext null
-        runCatching { decryptAttachment(file.readBytes(), attachment.key, attachment.digest, attachment.size.toULong()) }
+        runCatching { AttachmentCrypto.decryptToBytes(file, attachment) }
             .onFailure { Log.w(TAG, "can't decrypt attachment", it) }
             .getOrNull()
     }
 
     /** Writes a decrypted copy to the cache (cleared on every start) so another app can open it. */
     suspend fun exportForViewing(message: Message): File? = withContext(Dispatchers.IO) {
-        val bytes = readAttachment(message) ?: return@withContext null
-        val name = (message.attachment?.name ?: "file").replace(Regex("[^A-Za-z0-9._ -]"), "_").take(80)
-        File(openDir, message.id).apply { mkdirs() }.resolve(name).apply { writeBytes(bytes) }
+        val attachment = message.attachment ?: return@withContext null
+        val blob = blobFile(message.id).takeIf { it.exists() } ?: return@withContext null
+        val name = (attachment.name ?: "file").replace(Regex("[^A-Za-z0-9._ -]"), "_").take(80)
+        val target = File(openDir, message.id).apply { mkdirs() }.resolve(name)
+        runCatching { AttachmentCrypto.decryptToFile(blob, attachment, target); target }
+            .onFailure { Log.w(TAG, "can't decrypt attachment", it); target.delete() }
+            .getOrNull()
     }
 
     fun deleteMessage(message: Message) {
@@ -275,6 +317,15 @@ class Messenger(
         scope.launch {
             db.attachmentMessageIds(chat).forEach { blobFile(it).delete() }
             db.clearChat(chat)
+        }
+    }
+
+    /** Sets our reaction to [message], or removes it when it's the same emoji again. */
+    fun react(message: Message, emoji: String) {
+        val next = if (message.reactions.any { it.mine && it.emoji == emoji }) "" else emoji
+        scope.launch {
+            db.setReaction(message.chat, message.id, "", next)
+            sendControl(message.chat, Payload.React(message.id, next), ephemeral = false)
         }
     }
 
@@ -310,8 +361,30 @@ class Messenger(
     /** Saves our profile and sends it to everyone we've chatted with. */
     fun updateProfile(name: String, about: String, birthday: String?, photo: ByteArray?) {
         scope.launch {
-            db.saveProfile(username, Profile(name.trim(), about.trim(), birthday, photo, System.currentTimeMillis()))
+            db.saveProfile(username, Profile(name.trim(), about.trim(), birthday, photo, System.currentTimeMillis(), accessKey))
             shareProfile()
+        }
+    }
+
+    /** A contact's online status / last seen, or null if they hide it (or we hide ours). */
+    suspend fun presence(chat: String): Presence? {
+        if (!settings.showPresence.value) return null
+        val key = withContext(Dispatchers.IO) { db.contact(chat)?.profile?.accessKey } ?: return null
+        return runCatching { api.presence(chat, key) }.getOrNull()
+    }
+
+    /** Tells the server whether the app is in the foreground (online), if we show our presence. */
+    fun setActive(active: Boolean) {
+        scope.launch { runCatching { api.setActive(active && settings.showPresence.value) } }
+    }
+
+    val showPresence: StateFlow<Boolean> get() = settings.showPresence
+
+    fun setShowPresence(show: Boolean) {
+        settings.setShowPresence(show)
+        scope.launch {
+            runCatching { api.setPresenceVisible(show) }
+            runCatching { api.setActive(show && inForeground) }
         }
     }
 
@@ -380,9 +453,10 @@ class Messenger(
     }
 
     private suspend fun onConnected() {
-        // Anything written while offline goes out now, in order.
-        val pending = lock.withLock { db.pendingSends() }
+        // Anything written while offline goes out now, in order: messages, then receipts/reactions/profiles.
+        val (pending, outbox) = lock.withLock { db.pendingSends() to db.outbox() }
         pending.forEach { transmit(it.clientSeq, it.chat, it.envelope, ephemeral = false) }
+        outbox.forEach { transmit(it.clientSeq, it.chat, it.envelope, ephemeral = false) }
         // Resume transfers cut short by the app being killed.
         db.interruptedTransfers().forEach { message ->
             when (message.attachment?.state) {
@@ -390,13 +464,55 @@ class Messenger(
                 AttachmentState.DOWNLOADING -> download(message)
             }
         }
-        profileSends.clear() // unconfirmed shares from the last connection are sent again
+        if (store.getLong(KEY_ACCESS_KEY_UPLOADED) == 0L) {
+            runCatching { api.setAccessKey(accessKey) }
+                .onSuccess { store.putLong(KEY_ACCESS_KEY_UPLOADED, 1) }
+                .onFailure { Log.w(TAG, "access key upload failed", it) }
+        }
+        runCatching {
+            api.setPresenceVisible(settings.showPresence.value)
+            api.setActive(inForeground && settings.showPresence.value)
+        }
         runCatching { shareProfile() }.onFailure { Log.w(TAG, "profile share failed", it) }
         runCatching { maintainKeys() }.onFailure { Log.w(TAG, "key maintenance failed", it) }
     }
 
+    /**
+     * Sends an encrypted envelope. To contacts who gave us their access key (with their profile)
+     * it goes sealed: wrapped for their identity key and posted without logging in, so the server
+     * can't see who sent it. Otherwise it goes over our logged-in WebSocket.
+     */
     private fun transmit(clientSeq: Long, to: String, envelope: ByteArray, ephemeral: Boolean) {
-        socket?.send(Frames.send(clientSeq, to, envelope, ephemeral).toByteString())
+        sealedQueue.trySend(Outgoing(clientSeq, to, envelope, ephemeral))
+    }
+
+    private class Outgoing(val clientSeq: Long, val to: String, val envelope: ByteArray, val ephemeral: Boolean)
+
+    /** One queue, sent in order, so messages arrive in the order they were written. */
+    private val sealedQueue = Channel<Outgoing>(Channel.UNLIMITED).also { queue ->
+        scope.launch { for (out in queue) sendOne(out) }
+    }
+
+    private suspend fun sendOne(out: Outgoing) {
+        val contact = withContext(Dispatchers.IO) { db.contact(out.to) }
+        val accessKey = contact?.profile?.accessKey
+        val identity = contact?.identityKey
+        if (accessKey != null && identity != null) {
+            try {
+                val sealed = sealSender(username, identity, out.envelope)
+                val (serverId, _) = api.sendSealed(out.to, accessKey, sealed, out.ephemeral)
+                if (!out.ephemeral && serverId != 0L) onSent(out.clientSeq)
+                return
+            } catch (e: ApiException) {
+                // 401: their key changed (e.g. they reinstalled) — fall back to an identified send.
+                if (e.status == 429) _errors.tryEmit(e.message!!)
+                if (e.status != 401) return // stays pending; sent again on the next connection
+            } catch (e: Exception) {
+                Log.w(TAG, "sealed send failed", e)
+                return // offline: stays pending, sent again on the next connection
+            }
+        }
+        socket?.send(Frames.send(out.clientSeq, out.to, out.envelope, out.ephemeral).toByteString())
     }
 
     private fun ack(serverId: Long) {
@@ -406,10 +522,22 @@ class Messenger(
     private suspend fun handle(frame: ServerFrame) {
         when (frame) {
             is ServerFrame.Message -> receive(frame)
-            is ServerFrame.Sent -> profileSends.remove(frame.clientSeq)?.let { (chat, version) -> db.setProfileShared(chat, version) }
-                ?: db.markSent(frame.clientSeq)
-            is ServerFrame.Error -> profileSends.remove(frame.clientSeq) ?: db.markFailed(frame.clientSeq)
+            is ServerFrame.Sent -> onSent(frame.clientSeq)
+            is ServerFrame.Error -> {
+                if (frame.code == ERROR_RATE_LIMITED) _errors.tryEmit("You're sending too fast. Try again in a moment.")
+                db.takeFromOutbox(frame.clientSeq) ?: db.markFailed(frame.clientSeq)
+            }
             ServerFrame.QueueEmpty -> drained.tryEmit(Unit)
+        }
+    }
+
+    /** The server stored [clientSeq]: a message is now "sent"; a control message leaves the outbox. */
+    private fun onSent(clientSeq: Long) {
+        val control = db.takeFromOutbox(clientSeq)
+        if (control == null) {
+            db.markSent(clientSeq)
+        } else {
+            control.profileVersion?.let { db.setProfileShared(control.chat, it) }
         }
     }
 
@@ -420,16 +548,22 @@ class Messenger(
         val stored = m.serverId != 0L // 0 = ephemeral (typing)
         if (stored && db.isProcessed(m.serverId)) return ack(m.serverId)
 
+        var from = m.from
         val plaintext = lock.withLock {
-            runCatching { decrypt(m.from, m.envelope, m.sentAtMs) }
-                .onFailure { Log.w(TAG, "could not decrypt message from ${m.from}: $it") }
+            runCatching {
+                // Sealed sender: the server doesn't know who sent it; the sender is inside.
+                val envelope = if (from.isEmpty()) unseal(m.envelope).also { from = it.first }.second else m.envelope
+                decrypt(from, envelope, m.sentAtMs)
+            }
+                .onFailure { Log.w(TAG, "could not decrypt message from ${from.ifEmpty { "a sealed sender" }}: $it") }
                 .getOrNull()
         }
         when (val payload = plaintext?.let(Payload::decode)) {
-            is Payload.Text -> onText(m.from, payload, m.sentAtMs)
-            is Payload.Receipt -> db.applyReceipt(m.from, payload.ids, payload.status)
-            Payload.Typing -> onTyping(m.from)
-            is Payload.ProfileUpdate -> db.saveProfile(m.from, payload.profile)
+            is Payload.Text -> onText(from, payload, m.sentAtMs)
+            is Payload.Receipt -> db.applyReceipt(from, payload.ids, payload.status)
+            Payload.Typing -> onTyping(from)
+            is Payload.ProfileUpdate -> db.saveProfile(from, payload.profile)
+            is Payload.React -> db.setReaction(from, payload.messageId, from, payload.emoji)
             null -> Unit
         }
         if (stored) {
@@ -442,9 +576,7 @@ class Messenger(
         val attachment = p.attachment?.toAttachment(AttachmentState.REMOTE)
         val message = Message(p.id, from, outgoing = false, p.body, sentAt, Status.READ, p.replyTo, p.replyPreview, attachment = attachment)
         if (!db.insertMessage(message)) return
-        if (attachment != null && attachment.size <= if (attachment.isImage) AUTO_DOWNLOAD_IMAGE else AUTO_DOWNLOAD_FILE) {
-            download(message)
-        }
+        if (attachment != null && attachment.size <= autoDownloadLimit(attachment)) download(message)
         _typing.update { it - from }
         if (inForeground && activeChat == from) {
             db.markRead(from)
@@ -455,6 +587,11 @@ class Messenger(
         }
     }
 
+    private fun autoDownloadLimit(a: Attachment) = when {
+        a.isImage || a.mime.startsWith("audio/") -> AUTO_DOWNLOAD_MEDIA
+        else -> AUTO_DOWNLOAD_FILE
+    }
+
     private fun onTyping(from: String) {
         val at = System.currentTimeMillis()
         _typing.update { it + (from to at) }
@@ -462,6 +599,20 @@ class Messenger(
             delay(TYPING_VISIBLE_MS)
             _typing.update { if (it[from] == at) it - from else it }
         }
+    }
+
+    /**
+     * Must hold [lock]. Opens a sealed-sender envelope. Only contacts can seal to us (they need our
+     * access key), so the claimed sender must be a contact, and a new handshake inside must use the
+     * identity key we already know for them; the inner message then only decrypts with their session.
+     */
+    private fun unseal(sealed: ByteArray): Pair<String, ByteArray> {
+        val content = unsealSender(account, sealed)
+        val known = db.contact(content.sender)?.identityKey ?: error("sealed message from unknown sender ${content.sender}")
+        if (isPrekeyEnvelope(content.envelope)) {
+            check(prekeyEnvelopeIdentity(content.envelope)?.contentEquals(known) == true) { "sealed handshake with a different identity key" }
+        }
+        return content.sender to content.envelope
     }
 
     /** Must hold [lock]. */
@@ -531,10 +682,8 @@ class Messenger(
             return
         }
         // The first message to someone (and the first after we edit our profile) carries our profile.
-        if (socket != null) {
-            db.profile(username)?.let { own ->
-                if (message.chat in db.contactsNeedingProfile(own.updatedAt)) shareProfileLocked(message.chat, pair, own)
-            }
+        db.profile(username)?.let { own ->
+            if (message.chat in db.contactsNeedingProfile(own.updatedAt)) shareProfileLocked(message.chat, pair, own)
         }
         val attachment = message.attachment?.let(Payload.AttachmentRef::from)
         val payload = Payload.Text(message.id, message.body, message.replyTo, message.replyPreview, attachment)
@@ -554,6 +703,7 @@ class Messenger(
             Log.w(TAG, "attachment upload failed", e)
             db.setAttachmentState(message.id, AttachmentState.FAILED)
             db.setFailed(message.id)
+            if (e is ApiException && e.status == 429) _errors.tryEmit(e.message!!)
             return
         } finally {
             progressDone(message.id)
@@ -573,35 +723,50 @@ class Messenger(
         _transfers.update { it - messageId }
     }
 
+    /** Creates our profile (with our access key) the first time, so contacts can always get the key. */
+    private fun ensureOwnProfile() {
+        val own = db.profile(username)
+        when {
+            own == null -> db.saveProfile(username, Profile("", "", null, null, System.currentTimeMillis(), accessKey))
+            own.accessKey == null -> db.saveProfile(username, own.copy(updatedAt = System.currentTimeMillis(), accessKey = accessKey))
+        }
+    }
+
     /** Sends our latest profile to every contact we've written to that doesn't have it yet. */
     private suspend fun shareProfile() {
-        if (socket == null) return
         val own = db.profile(username) ?: return
         lock.withLock {
             db.contactsNeedingProfile(own.updatedAt).forEach { chat ->
-                runCatching { loadSessions(chat) }.getOrNull()?.let { shareProfileLocked(chat, it, own) }
+                loadSessions(chat)?.let { shareProfileLocked(chat, it, own) }
             }
         }
     }
 
-    /** Must hold [lock]. Stored by the server like a message; marked as shared once it confirms. */
+    /** Must hold [lock]. Kept in the outbox until the server confirms it; then marked as shared. */
     private fun shareProfileLocked(chat: String, pair: SessionPair, own: Profile) {
-        if (profileSends.values.any { it.first == chat && it.second == own.updatedAt }) return // already on its way
+        if (db.outbox().any { it.chat == chat && it.profileVersion == own.updatedAt }) return // already on its way
         val envelope = runCatching { pair.current.encrypt(Payload.ProfileUpdate(own).encode()) }.getOrNull() ?: return
         persist(chat, pair)
         val seq = nextSeq.incrementAndGet()
-        profileSends[seq] = chat to own.updatedAt
+        db.addToOutbox(seq, chat, envelope, own.updatedAt)
         transmit(seq, chat, envelope, ephemeral = false)
     }
 
-    /** Receipts and typing indicators: encrypted like messages, but not shown or stored. */
+    /**
+     * Receipts, reactions and typing indicators: encrypted like messages but not shown as messages.
+     * Stored ones wait in the outbox until the server confirms them, so they survive going offline.
+     */
     private suspend fun sendControl(chat: String, payload: Payload, ephemeral: Boolean) {
-        if (socket == null) return
+        if (ephemeral && socket == null) return
+        val seq = nextSeq.incrementAndGet()
         val envelope = lock.withLock {
             val pair = loadSessions(chat) ?: return
-            runCatching { pair.current.encrypt(payload.encode()) }.getOrNull()?.also { persist(chat, pair) }
-        } ?: return
-        transmit(nextSeq.incrementAndGet(), chat, envelope, ephemeral)
+            val envelope = runCatching { pair.current.encrypt(payload.encode()) }.getOrNull() ?: return
+            persist(chat, pair)
+            if (!ephemeral) db.addToOutbox(seq, chat, envelope, null)
+            envelope
+        }
+        transmit(seq, chat, envelope, ephemeral)
     }
 
     // ------------------------------------------------------------------------------------------
@@ -611,10 +776,14 @@ class Messenger(
         sessions[username]?.let { return it }
         val (current, previous) = db.sessions(username)
         current ?: return null
-        return SessionPair(
-            KuantumSession.fromBytes(store.open(current)),
-            previous?.let { KuantumSession.fromBytes(store.open(it)) },
-        ).also { sessions[username] = it }
+        return try {
+            SessionPair(KuantumSession.fromBytes(store.open(current)), previous?.let { KuantumSession.fromBytes(store.open(it)) })
+        } catch (e: Exception) {
+            // Made by an older protocol version: start over with a fresh handshake.
+            Log.w(TAG, "dropping unreadable session with $username", e)
+            db.clearSessions(username)
+            return null
+        }.also { sessions[username] = it }
     }
 
     private suspend fun createSession(username: String): SessionPair {
@@ -660,10 +829,13 @@ class Messenger(
 
     companion object {
         private const val TAG = "Messenger"
+        private const val ERROR_RATE_LIMITED = 5
         const val KEY_SPK_ROTATED = "spk_rotated_at"
+        private const val KEY_ACCESS_KEY = "access_key"
+        private const val KEY_ACCESS_KEY_UPLOADED = "access_key_uploaded"
         const val ATTACHMENT_DIR = "attachments"
         const val OPEN_DIR = "open"
-        private const val AUTO_DOWNLOAD_IMAGE = 15L * 1024 * 1024
+        private const val AUTO_DOWNLOAD_MEDIA = 15L * 1024 * 1024
         private const val AUTO_DOWNLOAD_FILE = 2L * 1024 * 1024
         private const val TYPING_THROTTLE_MS = 3_000L
         private const val TYPING_VISIBLE_MS = 5_000L
@@ -671,5 +843,72 @@ class Messenger(
         private const val TARGET_KEYS = 100
         private const val SIGNED_PREKEY_ROTATION_MS = 7L * 24 * 60 * 60 * 1000
         private const val SIGNED_PREKEY_MAX_AGE_S = 2_592_000UL // 30 days
+    }
+}
+
+/**
+ * Attachment blob crypto. New attachments use format 2: chunked AES-256-GCM streamed through the
+ * Rust encryptor, so even 100 MB files never sit in memory. Format 1 (one AES-GCM block) is still
+ * read for attachments received before 0.1.0-alpha.3.
+ */
+internal object AttachmentCrypto {
+    private const val BUFFER = 256 * 1024
+
+    /** Streams [open] into [target] encrypted; returns key, digest and plaintext size. */
+    fun encrypt(open: () -> java.io.InputStream, target: File): app.kuantum.crypto.StreamedAttachment = try {
+        AttachmentEncryptor().use { encryptor ->
+            target.outputStream().buffered().use { out ->
+                open().use { input ->
+                    val buffer = ByteArray(BUFFER)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > Media.MAX_BYTES) throw TooLargeException()
+                        if (n > 0) out.write(encryptor.update(buffer.copyOf(n)))
+                    }
+                }
+                encryptor.finish().also { out.write(it.tail) }
+            }
+        }
+    } catch (e: Exception) {
+        target.delete()
+        throw e
+    }
+
+    /** Checks digest and every chunk's tag without keeping the plaintext. */
+    fun verify(blob: File, a: Attachment): Boolean {
+        if (a.format == AttachmentFormat.SINGLE) decryptToBytes(blob, a) else stream(blob, a) {}
+        return true
+    }
+
+    fun decryptToBytes(blob: File, a: Attachment): ByteArray =
+        if (a.format == AttachmentFormat.SINGLE) {
+            decryptAttachment(blob.readBytes(), a.key, a.digest, a.size.toULong())
+        } else {
+            java.io.ByteArrayOutputStream(a.size.toInt().coerceAtLeast(0)).also { out -> stream(blob, a) { out.write(it) } }.toByteArray()
+        }
+
+    fun decryptToFile(blob: File, a: Attachment, target: File) {
+        if (a.format == AttachmentFormat.SINGLE) {
+            target.writeBytes(decryptToBytes(blob, a))
+        } else {
+            target.outputStream().buffered().use { out -> stream(blob, a) { out.write(it) } }
+        }
+    }
+
+    private inline fun stream(blob: File, a: Attachment, sink: (ByteArray) -> Unit) {
+        AttachmentDecryptor(a.key, a.digest, a.size.toULong()).use { decryptor ->
+            blob.inputStream().buffered().use { input ->
+                val buffer = ByteArray(BUFFER)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    if (n > 0) decryptor.update(buffer.copyOf(n)).takeIf { it.isNotEmpty() }?.let(sink)
+                }
+            }
+            decryptor.finish()
+        }
     }
 }
