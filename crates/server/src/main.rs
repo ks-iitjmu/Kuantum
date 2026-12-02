@@ -1,8 +1,9 @@
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use kuantum_server::attachments::{self, AttachmentStore};
 use kuantum_server::push::Push;
-use kuantum_server::{AppState, db::Db, now_ms, router};
+use kuantum_server::{AppState, Options, db::Db, now_ms, router};
 use tracing_subscriber::EnvFilter;
 
 /// Undelivered messages are dropped after this long.
@@ -24,7 +25,13 @@ async fn main() {
     }
     let attachment_dir = std::env::var("KUANTUM_ATTACHMENTS").unwrap_or_else(|_| "attachments".into());
     let store = AttachmentStore::open(&attachment_dir).expect("failed to open attachment directory");
-    let state = AppState::with_push(Db::open(&db_path).expect("failed to open database"), store, push);
+    // Behind Caddy every connection comes from 127.0.0.1; the real client is in X-Forwarded-For.
+    let trust_proxy = std::env::var("KUANTUM_TRUST_PROXY").is_ok_and(|v| v == "1");
+    if trust_proxy {
+        tracing::info!("trusting X-Forwarded-For from the reverse proxy for client addresses");
+    }
+    let options = Options { trust_proxy, ..Options::default() };
+    let state = AppState::with_options(Db::open(&db_path).expect("failed to open database"), store, push, options);
 
     let purge_state = state.clone();
     tokio::spawn(async move {
@@ -46,7 +53,7 @@ async fn main() {
 
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("failed to bind");
     tracing::info!("Kuantum server {} listening on {addr} (database: {db_path})", env!("CARGO_PKG_VERSION"));
-    axum::serve(listener, router(state))
+    axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
             tracing::info!("shutting down");

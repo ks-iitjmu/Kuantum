@@ -9,16 +9,24 @@
 //! | GET    | /v1/users/{username}/keys| yes  | `PreKeyBundle` bytes (one-time keys are consumed) |
 //! | PUT    | /v1/push-token           | yes  | JSON `{token}` (FCM registration token) -> 204    |
 //! | DELETE | /v1/push-token           | yes  | 204                                               |
+//! | PUT    | /v1/access-key           | yes  | JSON `{key}` (base64, 16 bytes) -> 204            |
+//! | POST   | /v1/sealed/{username}    | key  | sealed message -> JSON `{serverId, sentAtMs}`     |
+//! | PUT    | /v1/presence/active      | yes  | JSON `{active}` -> 204                            |
+//! | PUT    | /v1/presence/settings    | yes  | JSON `{visible}` -> 204                           |
+//! | GET    | /v1/presence/{username}  | key  | JSON `{online, lastSeenMs}`                       |
 //! | DELETE | /v1/account              | yes  | 204                                               |
 //! | GET    | /v1/ws                   | yes  | WebSocket upgrade (see `frames`)                  |
+//!
+//! "key" routes need no account but an `X-Access-Key` header with the target user's access key.
+//! Rate limits (see `ratelimit`) answer 429 with `Retry-After`.
 
 use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use kuantum_protocol::PreKeyUpload;
 use serde::{Deserialize, Serialize};
@@ -28,6 +36,8 @@ use crate::auth::{AuthUser, MIN_PASSWORD_LEN, hash_token, valid_username};
 use crate::db::AddKeysOutcome;
 use crate::error::ApiError;
 use crate::now_ms;
+use crate::ratelimit::ClientIp;
+use crate::sealed::{authorize, decode_access_key, hash_access_key};
 
 #[derive(Deserialize)]
 pub struct RegisterRequest {
@@ -36,9 +46,11 @@ pub struct RegisterRequest {
 }
 
 pub async fn register(
+    ClientIp(ip): ClientIp,
     State(state): State<Arc<AppState>>,
     Json(req): Json<RegisterRequest>,
 ) -> Result<StatusCode, ApiError> {
+    state.limits.register.check(ip)?;
     if !valid_username(&req.username) {
         return Err(ApiError::BadRequest("invalid username"));
     }
@@ -88,10 +100,11 @@ pub async fn key_counts(user: AuthUser, State(state): State<Arc<AppState>>) -> R
 }
 
 pub async fn fetch_bundle(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<Arc<AppState>>,
     Path(username): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
+    state.limits.bundle_fetch.check(user.id)?;
     let user_id = state.db.user_id(&username)?.ok_or(ApiError::NotFound)?;
     let bundle = state.db.take_bundle(user_id)?.ok_or(ApiError::NotFound)?;
     Ok(([(CONTENT_TYPE, "application/octet-stream")], bundle.encode()))
@@ -120,9 +133,104 @@ pub async fn delete_push_token(user: AuthUser, State(state): State<Arc<AppState>
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Deleting the user row also removes the access key, presence settings and "last seen".
 pub async fn delete_account(user: AuthUser, State(state): State<Arc<AppState>>) -> Result<StatusCode, ApiError> {
     state.db.delete_user(user.id)?;
+    state.hub.forget(user.id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct AccessKeyRequest {
+    key: String,
+}
+
+/// The random key contacts need for sealed sending and presence lookups. Only its hash is stored.
+pub async fn set_access_key(
+    user: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AccessKeyRequest>,
+) -> Result<StatusCode, ApiError> {
+    let key = decode_access_key(&req.key).ok_or(ApiError::BadRequest("access key must be 16 bytes of base64"))?;
+    state.db.set_access_key_hash(user.id, &hash_access_key(&key))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct ActiveRequest {
+    active: bool,
+}
+
+/// The app reports moving to the foreground (`true`) or background (`false`).
+pub async fn set_presence_active(
+    user: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ActiveRequest>,
+) -> Result<StatusCode, ApiError> {
+    if state.hub.set_active(user.id, req.active) {
+        state.db.set_last_seen(user.id, now_ms())?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct PresenceSettingsRequest {
+    visible: bool,
+}
+
+pub async fn set_presence_settings(
+    user: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PresenceSettingsRequest>,
+) -> Result<StatusCode, ApiError> {
+    state.db.set_presence_visible(user.id, req.visible)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceResponse {
+    online: bool,
+    last_seen_ms: Option<i64>,
+}
+
+/// Contacts only (they hold the target's access key). Every failure is the same 404.
+pub async fn presence(
+    ip: ClientIp,
+    State(state): State<Arc<AppState>>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<PresenceResponse>, ApiError> {
+    lookup_presence(ip, &state, &username, &headers)
+}
+
+/// `GET /v1/presence/active` and `/v1/presence/settings` are lookups of users with those names;
+/// the static routes for the PUTs would otherwise shadow them.
+pub async fn presence_of_active(
+    ip: ClientIp,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<PresenceResponse>, ApiError> {
+    lookup_presence(ip, &state, "active", &headers)
+}
+
+pub async fn presence_of_settings(
+    ip: ClientIp,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<PresenceResponse>, ApiError> {
+    lookup_presence(ip, &state, "settings", &headers)
+}
+
+fn lookup_presence(
+    ClientIp(ip): ClientIp,
+    state: &AppState,
+    username: &str,
+    headers: &HeaderMap,
+) -> Result<Json<PresenceResponse>, ApiError> {
+    state.limits.presence_lookup.check(ip)?;
+    let info = authorize(state, username, headers)?.filter(|i| i.presence_visible).ok_or(ApiError::NotFound)?;
+    Ok(Json(PresenceResponse { online: state.hub.is_online(info.user_id), last_seen_ms: info.last_seen_ms }))
 }
 
 /// Verifies every signature, so the server never hands out keys their owner didn't sign.

@@ -8,8 +8,10 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use kuantum_protocol::{Account, Envelope, PreKeyBundle, PreKeyUpload, Session};
 use kuantum_server::attachments::AttachmentStore;
 use kuantum_server::frames::{ClientFrame, ErrorCode, ServerFrame};
-use kuantum_server::{AppState, db::Db, router};
+use kuantum_server::{AppState, Limit, Options, RateLimits, db::Db, router};
 use reqwest::StatusCode;
+use serde_json::Value;
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -20,16 +22,21 @@ async fn start_server() -> String {
 }
 
 async fn start_server_with_state() -> (String, std::sync::Arc<AppState>) {
+    start_server_with_options(Options::default()).await
+}
+
+async fn start_server_with_options(options: Options) -> (String, std::sync::Arc<AppState>) {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
         "kuantum-test-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let state = AppState::new(Db::open(":memory:").unwrap(), AttachmentStore::open(dir).unwrap());
+    let state =
+        AppState::with_options(Db::open(":memory:").unwrap(), AttachmentStore::open(dir).unwrap(), None, options);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = router(state.clone());
+    let app = router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (format!("127.0.0.1:{}", addr.port()), state)
 }
@@ -42,13 +49,18 @@ struct Client {
 }
 
 impl Client {
-    async fn register(host: &str, username: &str) -> Self {
-        let client = Self {
+    /// A client for an account registered earlier (passwords are derived from the username).
+    fn existing(host: &str, username: &str) -> Self {
+        Self {
             http: reqwest::Client::new(),
             host: host.to_owned(),
             username: username.to_owned(),
             password: format!("{username}-{}", "x".repeat(40)),
-        };
+        }
+    }
+
+    async fn register(host: &str, username: &str) -> Self {
+        let client = Self::existing(host, username);
         let res = client
             .http
             .post(client.url("/v1/register"))
@@ -410,4 +422,360 @@ async fn encrypted_attachments_round_trip() {
     assert_eq!(kuantum_server::attachments::purge(&state, kuantum_server::now_ms() + 1), 1);
     let gone = bob.auth(bob.http.get(url(&format!("/v1/attachments/{id}")))).send().await.unwrap();
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+impl Client {
+    async fn set_access_key(&self, key: &[u8]) -> StatusCode {
+        let req = self.auth(self.http.put(self.url("/v1/access-key"))).json(&serde_json::json!({ "key": b64(key) }));
+        req.send().await.unwrap().status()
+    }
+
+    async fn put_json(&self, path: &str, body: serde_json::Value) -> StatusCode {
+        self.auth(self.http.put(self.url(path))).json(&body).send().await.unwrap().status()
+    }
+}
+
+/// Unauthenticated sealed send; returns (status, JSON body or Null).
+async fn post_sealed(host: &str, to: &str, key: Option<&[u8]>, body: Vec<u8>, ephemeral: bool) -> (StatusCode, Value) {
+    let query = if ephemeral { "?ephemeral=true" } else { "" };
+    let mut req = reqwest::Client::new().post(format!("http://{host}/v1/sealed/{to}{query}")).body(body);
+    if let Some(key) = key {
+        req = req.header("X-Access-Key", b64(key));
+    }
+    let res = req.send().await.unwrap();
+    let status = res.status();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+async fn get_presence(host: &str, of: &str, key: Option<&[u8]>) -> (StatusCode, Value) {
+    let mut req = reqwest::Client::new().get(format!("http://{host}/v1/presence/{of}"));
+    if let Some(key) = key {
+        req = req.header("X-Access-Key", b64(key));
+    }
+    let res = req.send().await.unwrap();
+    let status = res.status();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn sealed_sender_messages_hide_the_sender() {
+    let host = start_server().await;
+    let alice = Client::register(&host, "alice").await;
+    let bob = Client::register(&host, "bob").await;
+    let (alice_acc, mut bob_acc) = (Account::create(1), Account::create(1));
+    bob.upload_keys(&bob_acc).await;
+    let bob_key = [7u8; 16];
+    assert_eq!(bob.set_access_key(&bob_key).await, StatusCode::NO_CONTENT);
+    assert_eq!(bob.set_access_key(&[1u8; 15]).await, StatusCode::BAD_REQUEST);
+
+    // Alice seals her first message; the server can't tell who it's from.
+    let mut session = Session::initiate(&alice_acc, &alice.fetch_bundle("bob").await).unwrap();
+    let envelope = session.encrypt(b"sealed hello").unwrap().encode();
+    let sealed = kuantum_protocol::seal("alice", &bob_acc.identity_key(), &envelope).unwrap();
+    let (status, body) = post_sealed(&host, "bob", Some(&bob_key), sealed.clone(), false).await;
+    assert_eq!(status, StatusCode::OK);
+    let server_id = body["serverId"].as_i64().unwrap();
+    assert!(server_id > 0 && body["sentAtMs"].as_i64().unwrap() > 0);
+
+    let mut b = bob.connect().await;
+    let frame = b.recv().await;
+    let ServerFrame::Message { server_id: id, from, envelope: payload, .. } = ServerFrame::decode(&frame).unwrap()
+    else {
+        panic!("expected MESSAGE");
+    };
+    assert_eq!((id, from, payload), (server_id, "", &sealed[..]));
+    let (sender, inner) = kuantum_protocol::unseal(&bob_acc, payload).unwrap();
+    assert_eq!(sender, "alice");
+    let inner = Envelope::decode(&inner).unwrap();
+    assert_eq!(inner.pqxdh.as_ref().unwrap().identity_key, alice_acc.identity_key()); // the app checks this
+    let (_, plaintext) = Session::respond(&mut bob_acc, &inner).unwrap();
+    assert_eq!(plaintext, b"sealed hello");
+    b.expect(ServerFrame::QueueEmpty).await;
+
+    // Ephemeral: delivered live with server id 0, never queued.
+    let (status, body) = post_sealed(&host, "bob", Some(&bob_key), b"typing".to_vec(), true).await;
+    assert_eq!((status, body["serverId"].as_i64()), (StatusCode::OK, Some(0)));
+    let frame = b.recv().await;
+    assert!(matches!(ServerFrame::decode(&frame), Some(ServerFrame::Message { server_id: 0, from: "", .. })));
+    drop(b);
+    post_sealed(&host, "bob", Some(&bob_key), b"typing".to_vec(), true).await;
+    let mut b = bob.connect().await;
+    assert_eq!(b.expect_message_id().await, server_id); // only the unacked queued message
+    b.expect(ServerFrame::QueueEmpty).await;
+
+    // Unknown user, no access key set, wrong key and missing key all look the same.
+    let (unknown, e1) = post_sealed(&host, "nobody", Some(&bob_key), b"x".to_vec(), false).await;
+    let (no_key, e2) = post_sealed(&host, "alice", Some(&bob_key), b"x".to_vec(), false).await;
+    let (wrong, e3) = post_sealed(&host, "bob", Some(&[8u8; 16]), b"x".to_vec(), false).await;
+    let (missing, e4) = post_sealed(&host, "bob", None, b"x".to_vec(), false).await;
+    for (status, body) in [(unknown, e1), (no_key, e2), (wrong, e3), (missing, e4)] {
+        assert_eq!((status, body), (StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "unauthorized" })));
+    }
+    let too_big = vec![0u8; kuantum_server::MAX_ENVELOPE_LEN + 1024 + 1];
+    assert_eq!(post_sealed(&host, "bob", Some(&bob_key), too_big, false).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    let max = vec![0u8; kuantum_server::MAX_ENVELOPE_LEN + 1024];
+    assert_eq!(post_sealed(&host, "bob", Some(&bob_key), max, false).await.0, StatusCode::OK);
+}
+
+impl Ws {
+    async fn expect_message_id(&mut self) -> i64 {
+        match ServerFrame::decode(&self.recv().await).unwrap() {
+            ServerFrame::Message { server_id, .. } => server_id,
+            other => panic!("expected MESSAGE, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn sealed_send_to_a_full_queue_is_507() {
+    let (host, state) = start_server_with_state().await;
+    let bob = Client::register(&host, "bob").await;
+    bob.set_access_key(&[3u8; 16]).await;
+    let bob_id = state.db().user_id("bob").unwrap().unwrap();
+    for _ in 0..kuantum_server::db::MAX_QUEUED_MESSAGES {
+        state.db().enqueue(bob_id, "", b"x", 0).unwrap().unwrap();
+    }
+    assert_eq!(
+        post_sealed(&host, "bob", Some(&[3u8; 16]), b"x".to_vec(), false).await.0,
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+}
+
+#[tokio::test]
+async fn presence_is_visible_to_contacts_only() {
+    let host = start_server().await;
+    let bob = Client::register(&host, "bob").await;
+    let key = [9u8; 16];
+    let not_found = (StatusCode::NOT_FOUND, serde_json::json!({ "error": "not found" }));
+
+    // No access key yet, unknown user, wrong or missing key: identical 404s.
+    assert_eq!(get_presence(&host, "bob", Some(&key)).await, not_found);
+    bob.set_access_key(&key).await;
+    assert_eq!(get_presence(&host, "nobody", Some(&key)).await, not_found);
+    assert_eq!(get_presence(&host, "bob", Some(&[1u8; 16])).await, not_found);
+    assert_eq!(get_presence(&host, "bob", None).await, not_found);
+
+    let presence = || get_presence(&host, "bob", Some(&key));
+    assert_eq!(presence().await, (StatusCode::OK, serde_json::json!({ "online": false, "lastSeenMs": null })));
+
+    // Online = connected and in the foreground.
+    let ws = bob.connect().await;
+    assert_eq!(presence().await.1["online"], false);
+    assert_eq!(
+        bob.put_json("/v1/presence/active", serde_json::json!({ "active": true })).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(presence().await.1, serde_json::json!({ "online": true, "lastSeenMs": null }));
+
+    // Backgrounded: offline, last seen now.
+    let before = kuantum_server::now_ms();
+    bob.put_json("/v1/presence/active", serde_json::json!({ "active": false })).await;
+    let (_, p) = presence().await;
+    assert_eq!(p["online"], false);
+    let seen = p["lastSeenMs"].as_i64().unwrap();
+    assert!(seen >= before);
+
+    // Foreground again, then the connection drops: last seen is updated.
+    bob.put_json("/v1/presence/active", serde_json::json!({ "active": true })).await;
+    assert_eq!(presence().await.1["online"], true);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    drop(ws);
+    let mut p = presence().await.1;
+    for _ in 0..50 {
+        if p["online"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        p = presence().await.1;
+    }
+    assert_eq!(p["online"], false);
+    assert!(p["lastSeenMs"].as_i64().unwrap() > seen);
+    // Reconnecting alone doesn't make the user online: the app must report being active.
+    let _ws = bob.connect().await;
+    assert_eq!(presence().await.1["online"], false);
+
+    // Hidden presence is a 404 like everything else.
+    assert_eq!(
+        bob.put_json("/v1/presence/settings", serde_json::json!({ "visible": false })).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(presence().await, not_found);
+    bob.put_json("/v1/presence/settings", serde_json::json!({ "visible": true })).await;
+    assert_eq!(presence().await.0, StatusCode::OK);
+
+    // Users named like the static presence routes can still be looked up.
+    let active_user = Client::register(&host, "active").await;
+    active_user.set_access_key(&key).await;
+    assert_eq!(get_presence(&host, "active", Some(&key)).await.0, StatusCode::OK);
+
+    // Account deletion removes the access key and presence data.
+    let res = bob.auth(bob.http.delete(bob.url("/v1/account"))).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(presence().await, not_found);
+    assert_eq!(post_sealed(&host, "bob", Some(&key), b"x".to_vec(), false).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn http_rate_limits_answer_429_with_retry_after() {
+    let limits = RateLimits {
+        bundle_fetch: Limit::new(2, Duration::from_secs(60)),
+        attachment_upload: Limit::new(1, Duration::from_secs(60)),
+        sealed_send: Limit::new(3, Duration::from_secs(60)),
+        presence_lookup: Limit::new(2, Duration::from_secs(60)),
+        ..RateLimits::default()
+    };
+    let (host, _) = start_server_with_options(Options { limits, trust_proxy: false }).await;
+    let http = reqwest::Client::new();
+
+    // Registration: 10 per hour per IP, bad requests included.
+    for i in 0..9 {
+        Client::register(&host, &format!("user{i}")).await;
+    }
+    let res = http
+        .post(format!("http://{host}/v1/register"))
+        .json(&serde_json::json!({ "username": "Bad Name", "password": "x".repeat(40) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let res = http
+        .post(format!("http://{host}/v1/register"))
+        .json(&serde_json::json!({ "username": "late", "password": "x".repeat(40) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = res.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((300..=360).contains(&retry), "{retry}");
+
+    // Per account: another account has its own budget.
+    let (a, b) = (Client::existing(&host, "user0"), Client::existing(&host, "user1"));
+    a.upload_keys(&Account::create(5)).await;
+    let fetch = |c: &Client| c.auth(c.http.get(c.url("/v1/users/user0/keys"))).send();
+    assert_eq!(fetch(&a).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(fetch(&a).await.unwrap().status(), StatusCode::OK);
+    let limited = fetch(&a).await.unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.headers().contains_key("retry-after"));
+    assert_eq!(fetch(&b).await.unwrap().status(), StatusCode::OK);
+
+    let upload = || a.auth(a.http.post(a.url("/v1/attachments"))).body(vec![1u8; 100]).send();
+    assert_eq!(upload().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(upload().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Per IP, counted even when the access key is wrong.
+    for _ in 0..3 {
+        assert_eq!(post_sealed(&host, "user0", None, b"x".to_vec(), false).await.0, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(post_sealed(&host, "user0", None, b"x".to_vec(), false).await.0, StatusCode::TOO_MANY_REQUESTS);
+    for _ in 0..2 {
+        assert_eq!(get_presence(&host, "user0", None).await.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(get_presence(&host, "user0", None).await.0, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn forwarded_client_ip_is_used_only_behind_a_trusted_proxy() {
+    let limits = RateLimits { presence_lookup: Limit::new(1, Duration::from_secs(60)), ..RateLimits::default() };
+    for trust_proxy in [false, true] {
+        let (host, _) = start_server_with_options(Options { limits, trust_proxy }).await;
+        let lookup = |forwarded: &str| {
+            reqwest::Client::new()
+                .get(format!("http://{host}/v1/presence/nobody"))
+                .header("X-Forwarded-For", forwarded)
+                .send()
+        };
+        assert_eq!(lookup("1.1.1.1, 10.0.0.1").await.unwrap().status(), StatusCode::NOT_FOUND);
+        // Same last entry: same client. A spoofed first entry doesn't help.
+        assert_eq!(lookup("9.9.9.9, 10.0.0.1").await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        // A different proxy-reported client only counts separately when the proxy is trusted.
+        let expected = if trust_proxy { StatusCode::NOT_FOUND } else { StatusCode::TOO_MANY_REQUESTS };
+        assert_eq!(lookup("1.1.1.1, 10.0.0.2").await.unwrap().status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn websocket_sends_are_rate_limited() {
+    let limits = RateLimits { ws_send: Limit::new(3, Duration::from_secs(60)), ..RateLimits::default() };
+    let (host, _) = start_server_with_options(Options { limits, trust_proxy: false }).await;
+    let alice = Client::register(&host, "alice").await;
+    let bob = Client::register(&host, "bob").await;
+    bob.upload_keys(&Account::create(1)).await;
+    let mut session = Session::initiate(&Account::create(0), &alice.fetch_bundle("bob").await).unwrap();
+    let mut a = alice.connect().await;
+    a.expect(ServerFrame::QueueEmpty).await;
+    for seq in 1..=3 {
+        a.send_envelope(seq, "bob", &session.encrypt(b"m").unwrap(), false).await;
+        a.expect_sent(seq).await;
+    }
+    a.send_envelope(4, "bob", &session.encrypt(b"m").unwrap(), true).await;
+    a.expect(ServerFrame::Error { client_seq: 4, code: ErrorCode::RateLimited as u8 }).await;
+    assert_eq!(ErrorCode::RateLimited as u8, 5);
+}
+
+#[tokio::test]
+async fn attachment_uploads_stream_and_clean_up_partial_files() {
+    let (host, state) = start_server_with_state().await;
+    let alice = Client::register(&host, "alice").await;
+    let url = |p: &str| format!("http://{host}{p}");
+
+    // A format 2 (streamed) attachment of a few MiB, uploaded and downloaded.
+    let file: Vec<u8> = (0..3_000_000u32).map(|i| (i % 249) as u8).collect();
+    let mut enc = kuantum_protocol::AttachmentEncryptor::new();
+    let mut blob = Vec::new();
+    for piece in file.chunks(100_000) {
+        blob.extend(enc.update(piece));
+    }
+    let done = enc.finish();
+    blob.extend_from_slice(&done.tail);
+    let res = alice.auth(alice.http.post(url("/v1/attachments"))).body(blob.clone()).send().await.unwrap();
+    let id = res.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+    let res = alice.auth(alice.http.get(url(&format!("/v1/attachments/{id}")))).send().await.unwrap();
+    assert_eq!(res.headers()["content-length"], blob.len().to_string().as_str());
+    let mut dec = kuantum_protocol::AttachmentDecryptor::new(&done.key, &done.digest, done.size).unwrap();
+    let mut plaintext = Vec::new();
+    let mut res = res;
+    while let Some(piece) = res.chunk().await.unwrap() {
+        plaintext.extend(dec.update(&piece).unwrap());
+    }
+    dec.finish().unwrap();
+    assert_eq!(plaintext, file);
+
+    // A chunked upload (no Content-Length) that the client abandons leaves nothing behind.
+    let mut tcp = TcpStream::connect(&host).await.unwrap();
+    let auth = b64(format!("alice:{}", alice.password).as_bytes());
+    let head = format!(
+        "POST /v1/attachments HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {auth}\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    for _ in 0..16 {
+        tcp.write_all(format!("{:x}\r\n", 65536).as_bytes()).await.unwrap();
+        tcp.write_all(&[0u8; 65536]).await.unwrap();
+        tcp.write_all(b"\r\n").await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let part_files = || {
+        std::fs::read_dir(state_dir(&state))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "part"))
+            .count()
+    };
+    assert_eq!(part_files(), 1); // being streamed to disk
+    drop(tcp);
+    for _ in 0..50 {
+        if part_files() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(part_files(), 0);
+    assert_eq!(std::fs::read_dir(state_dir(&state)).unwrap().count(), 1); // only the first blob
+}
+
+fn state_dir(state: &AppState) -> std::path::PathBuf {
+    state.attachments().dir().to_owned()
 }

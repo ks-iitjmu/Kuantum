@@ -16,8 +16,8 @@ use crate::frames::{ClientFrame, ErrorCode, ServerFrame};
 use crate::hub::Event;
 use crate::{AppState, now_ms};
 
-/// Largest envelope accepted (text messages; media will go through a separate attachment store).
-pub const MAX_ENVELOPE_LEN: usize = 64 * 1024;
+/// Largest envelope accepted (text messages; media goes through the attachment store).
+pub const MAX_ENVELOPE_LEN: usize = 128 * 1024;
 const MAX_FRAME_LEN: usize = MAX_ENVELOPE_LEN + 1024;
 const BATCH: u32 = 100;
 
@@ -36,7 +36,9 @@ async fn run(state: Arc<AppState>, user: AuthUser, socket: WebSocket) {
     tracing::debug!(user = %user.username, "connected");
     let mut conn = Connection { state: state.clone(), user, socket, cursor: 0 };
     let _ = conn.serve(&mut events).await;
-    state.hub.unregister(conn.user.id, connection_id);
+    if state.hub.unregister(conn.user.id, connection_id) {
+        let _ = state.db.set_last_seen(conn.user.id, now_ms()); // was online until now
+    }
     tracing::debug!(user = %conn.user.username, "disconnected");
 }
 
@@ -85,6 +87,9 @@ impl Connection {
 
     fn handle_send(&self, client_seq: u64, ephemeral: bool, to: &str, envelope: &[u8]) -> ServerFrame<'static> {
         let error = |code: ErrorCode| ServerFrame::Error { client_seq, code: code as u8 };
+        if self.state.limits.ws_send.check(self.user.id).is_err() {
+            return error(ErrorCode::RateLimited);
+        }
         if envelope.len() > MAX_ENVELOPE_LEN {
             return error(ErrorCode::TooLarge);
         }

@@ -72,6 +72,13 @@ pub struct StoredMessage {
     pub envelope: Vec<u8>,
 }
 
+pub struct AccessInfo {
+    pub user_id: i64,
+    pub access_key_hash: Option<[u8; 32]>,
+    pub presence_visible: bool,
+    pub last_seen_ms: Option<i64>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AddKeysOutcome {
     Added,
@@ -128,6 +135,40 @@ impl Db {
 
     pub fn delete_user(&self, user_id: i64) -> DbResult<()> {
         self.conn().execute("DELETE FROM users WHERE id = ?1", [user_id])?;
+        Ok(())
+    }
+
+    // ---- Access keys and presence ----
+
+    pub fn set_access_key_hash(&self, user_id: i64, hash: &[u8; 32]) -> DbResult<()> {
+        self.conn().execute("UPDATE users SET access_key_hash = ?1 WHERE id = ?2", params![&hash[..], user_id])?;
+        Ok(())
+    }
+
+    /// For unauthenticated requests addressed to `username`; `None` if there is no such user.
+    pub fn access_info(&self, username: &str) -> DbResult<Option<AccessInfo>> {
+        self.conn()
+            .prepare_cached(
+                "SELECT id, access_key_hash, presence_visible, last_seen_ms FROM users WHERE username = ?1",
+            )?
+            .query_row([username], |r| {
+                Ok(AccessInfo {
+                    user_id: r.get(0)?,
+                    access_key_hash: r.get(1)?,
+                    presence_visible: r.get(2)?,
+                    last_seen_ms: r.get(3)?,
+                })
+            })
+            .optional()
+    }
+
+    pub fn set_last_seen(&self, user_id: i64, now: i64) -> DbResult<()> {
+        self.conn().execute("UPDATE users SET last_seen_ms = ?1 WHERE id = ?2", params![now, user_id])?;
+        Ok(())
+    }
+
+    pub fn set_presence_visible(&self, user_id: i64, visible: bool) -> DbResult<()> {
+        self.conn().execute("UPDATE users SET presence_visible = ?1 WHERE id = ?2", params![visible, user_id])?;
         Ok(())
     }
 
@@ -319,13 +360,23 @@ impl Db {
 }
 
 /// Columns added after the first release.
+/// Databases from earlier releases are upgraded in place.
 fn migrate(conn: &Connection) -> DbResult<()> {
-    let has_push_token: bool =
-        conn.query_row("SELECT COUNT(*) > 0 FROM pragma_table_info('users') WHERE name = 'push_token'", [], |r| {
-            r.get(0)
-        })?;
-    if !has_push_token {
-        conn.execute("ALTER TABLE users ADD COLUMN push_token TEXT", [])?;
+    const USER_COLUMNS: &[(&str, &str)] = &[
+        ("push_token", "TEXT"),
+        // SHA-256 of the 16-byte access key shared with contacts (sealed sender, presence).
+        ("access_key_hash", "BLOB"),
+        ("last_seen_ms", "INTEGER"),
+        ("presence_visible", "INTEGER NOT NULL DEFAULT 1"),
+    ];
+    for (name, definition) in USER_COLUMNS {
+        let exists: bool =
+            conn.query_row("SELECT COUNT(*) > 0 FROM pragma_table_info('users') WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })?;
+        if !exists {
+            conn.execute(&format!("ALTER TABLE users ADD COLUMN {name} {definition}"), [])?;
+        }
     }
     Ok(())
 }
@@ -372,4 +423,37 @@ fn insert_one_time_keys(conn: &Connection, user_id: i64, u: &PreKeyUpload) -> Db
         stmt.execute(params![user_id, k.id, &k.public_key, &k.signature[..]])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_release_database_is_upgraded_in_place() {
+        let path = std::env::temp_dir().join(format!("kuantum-migrate-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE,
+                                     token_hash BLOB NOT NULL, created_at INTEGER NOT NULL);
+                 INSERT INTO users (username, token_hash, created_at) VALUES ('old', x'00', 1);",
+            )
+            .unwrap();
+        }
+        {
+            let db = Db::open(&path).unwrap();
+            let info = db.access_info("old").unwrap().unwrap();
+            assert!(info.access_key_hash.is_none() && info.presence_visible && info.last_seen_ms.is_none());
+            assert_eq!(db.push_token(info.user_id).unwrap(), None);
+            db.set_access_key_hash(info.user_id, &[1; 32]).unwrap();
+            db.set_last_seen(info.user_id, 42).unwrap();
+            db.set_presence_visible(info.user_id, false).unwrap();
+        }
+        // Reopening is a no-op and keeps the data.
+        let info = Db::open(&path).unwrap().access_info("old").unwrap().unwrap();
+        assert_eq!((info.access_key_hash, info.presence_visible, info.last_seen_ms), (Some([1; 32]), false, Some(42)));
+        let _ = std::fs::remove_file(&path);
+    }
 }

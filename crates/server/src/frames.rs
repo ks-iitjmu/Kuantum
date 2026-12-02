@@ -9,8 +9,10 @@
 //! Server -> client
 //! ```text
 //! 0x01 MESSAGE      server_id:u64 (0 = ephemeral)  sent_at_ms:u64  from_len:u8  from  envelope...
+//!                   (from is empty for sealed-sender messages; the payload is then a sealed message)
 //! 0x02 SENT         client_seq:u64  server_id:u64  sent_at_ms:u64
-//! 0x03 ERROR        client_seq:u64  code:u8
+//! 0x03 ERROR        client_seq:u64  code:u8 (1 unknown recipient, 2 too large, 3 queue full,
+//!                                            4 malformed, 5 rate limited)
 //! 0x04 QUEUE_EMPTY  (all queued messages have been delivered)
 //! ```
 
@@ -23,6 +25,8 @@ pub enum ErrorCode {
     TooLarge = 2,
     QueueFull = 3,
     Malformed = 4,
+    /// Too many SEND frames; retry later.
+    RateLimited = 5,
 }
 
 #[derive(Debug, PartialEq, Eq)]
