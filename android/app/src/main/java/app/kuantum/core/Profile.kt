@@ -13,14 +13,17 @@ data class Profile(
     val birthday: String?, // ISO date, yyyy-MM-dd
     val photo: ByteArray?, // small square JPEG
     val updatedAt: Long,
+    /** Lets contacts send us sealed-sender messages and see our presence; never shown. */
+    val accessKey: ByteArray? = null,
 ) {
     val birthdayDate: LocalDate? get() = birthday?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
 
     companion object {
         const val MAX_NAME = 40
         const val MAX_ABOUT = 140
-        /** Keeps a profile message well inside the server's 64 KB envelope limit. */
-        const val MAX_PHOTO_BYTES = 36 * 1024
+        /** Keeps a profile message well inside the server's 128 KB envelope limit. */
+        const val MAX_PHOTO_BYTES = 80 * 1024
+        const val ACCESS_KEY_BYTES = 16
 
         fun isValidBirthday(value: String): Boolean = try {
             LocalDate.parse(value).let { !it.isAfter(LocalDate.now()) && it.year >= 1900 }
